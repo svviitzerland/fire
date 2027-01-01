@@ -78,19 +78,18 @@ fn set_clock(nanos: u64) {
     }
 }
 
-/// Replaces the file even if the image has a dangling link there.
 fn write_etc(name: &str, text: &str) -> io::Result<()> {
-    fs::create_dir_all("/etc")?;
-    let path = format!("/etc/{name}");
-    let _ = fs::remove_file(&path);
-    fs::write(path, text)
+    fs::write(format!("/etc/{name}"), text)
 }
 
 fn setup(hostname: &str, dns: &[String]) -> io::Result<()> {
     check(unsafe { libc::sethostname(hostname.as_ptr().cast(), hostname.len()) })?;
     write_etc("hostname", &format!("{hostname}\n"))?;
     write_etc("hosts", &format!("127.0.0.1 localhost\n::1 localhost\n172.16.0.2 {hostname}\n"))?;
-    write_etc("resolv.conf", &dns.iter().map(|ip| format!("nameserver {ip}\n")).collect::<String>())
+    write_etc("resolv.conf", &dns.iter().map(|ip| format!("nameserver {ip}\n")).collect::<String>())?;
+    // Tells programs that they may be copies now. Without a handler for it, they don't notice.
+    unsafe { libc::kill(-1, libc::SIGURG) };
+    Ok(())
 }
 
 struct User {

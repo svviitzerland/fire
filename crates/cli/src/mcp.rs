@@ -232,6 +232,8 @@ fn call(dir: &Path, tool: &str, input: &Value) -> Result<(String, bool)> {
     let limit = Duration::from_secs(input["timeout"].as_u64().unwrap_or(120));
     let mut child = Command::new(std::env::current_exe()?)
         .args(args)
+        // What looks like an image here must not be a file there.
+        .current_dir(dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

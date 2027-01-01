@@ -1,7 +1,7 @@
 //! Each VM has a directory. Root owns it, except `jail`, which is all that its Firecracker process
 //! can write to. Paths in the jail are relative, so a fork finds its own files under the same names.
 
-use super::{client, net, random, setup, tool, ROOT};
+use super::{cage, client, memory, net, random, setup, tool, ROOT};
 use anyhow::{bail, ensure, Context, Result};
 use fire_proto::{Action, Exec};
 use serde::{Deserialize, Serialize};
@@ -10,11 +10,10 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::net::Ipv4Addr;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{chown, lchown, symlink, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{chown, lchown, symlink, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -68,6 +67,9 @@ pub struct Vm {
     /// The function that this is an instance of.
     #[serde(default)]
     pub function: Option<String>,
+    /// Whether it may reach this machine and its private network.
+    #[serde(default)]
+    pub lan: bool,
 }
 
 fn vms() -> PathBuf {
@@ -138,6 +140,11 @@ impl Vm {
     }
 
     pub fn create(name: Option<String>, fill: impl FnOnce(&mut Vm)) -> Result<Vm> {
+        Vm::create_on(None, name, fill)
+    }
+
+    /// Creates it with the number of a network that is ready.
+    fn create_on(network: Option<u32>, name: Option<String>, fill: impl FnOnce(&mut Vm)) -> Result<Vm> {
         let _lock = lock()?;
         let name = match name {
             Some(name) => name,
@@ -145,8 +152,7 @@ impl Vm {
         };
         check_name(&name)?;
         ensure!(!vms().join(&name).join("vm.json").exists(), "there already is a VM named {name}");
-        let used: Vec<u32> = Vm::all()?.iter().map(|vm| vm.index).collect();
-        let index = (1..=net::MAX_VMS).find(|index| !used.contains(index)).context("there are too many VMs")?;
+        let index = network.map_or_else(free_index, Ok)?;
         let mut vm = Vm {
             name,
             index,
@@ -160,6 +166,7 @@ impl Vm {
             args: vec![],
             detached: false,
             function: None,
+            lan: false,
         };
         fill(&mut vm);
         // What an interrupted fire may have left.
@@ -174,6 +181,9 @@ impl Vm {
         let path = vm.dir().join("vm.json");
         let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
         file.write_all(&serde_json::to_vec_pretty(&vm)?)?;
+        if network.is_some() {
+            let _ = fs::remove_file(ready_network(index));
+        }
         Ok(vm)
     }
 
@@ -251,48 +261,43 @@ impl Vm {
         });
         fs::write(self.dir().join("config.json"), serde_json::to_vec(&config)?)?;
         let _turn = boot_turn()?;
+        net::up(self.index, self.uid(), self.lan)?;
         self.launch(&["--config-file", "../config.json"])?;
         self.ready()
     }
 
-    /// Starts from the snapshot in the jail.
-    fn wake(&self) -> Result<()> {
+    /// Starts from the snapshot in the jail. With `fast`, fire hands it the memory it is going to need.
+    fn wake(&self, fast: Option<&Path>) -> Result<Option<memory::Asked>> {
         self.own(&self.jail().join("disk.ext4"))?;
         self.launch(&[])?;
+        let asked = match fast {
+            Some(saved) => memory::serve(&self.jail(), self.uid(), saved)?,
+            None => None,
+        };
+        let backend = match asked {
+            Some(_) => json!({ "backend_type": "Uffd", "backend_path": memory::SOCKET }),
+            None => json!({ "backend_type": "File", "backend_path": "memory" }),
+        };
         self.api("PUT", "/snapshot/load", json!({
             "snapshot_path": "state",
-            "mem_backend": { "backend_type": "File", "backend_path": "memory" },
+            "mem_backend": backend,
             "resume_vm": true,
         }))?;
-        self.ready()
+        self.ready()?;
+        Ok(asked)
     }
 
-    /// Starts Firecracker as a user of its own, in the VM's network namespace.
+    /// Starts Firecracker in the VM's network.
     fn launch(&self, args: &[&str]) -> Result<()> {
-        net::up(self.index, self.uid())?;
         let jail = self.jail();
         for name in ["api.sock", "v.sock"] {
             let _ = fs::remove_file(jail.join(name));
         }
         let console = File::options().append(true).create(true).mode(0o600).open(self.log())?;
         let namespace = File::open(Path::new("/run/netns").join(net::namespace(self.index)))?;
-        let kvm = fs::metadata("/dev/kvm").context("this machine has no /dev/kvm")?.gid();
-        let uid = self.uid();
-        let mut command = Command::new(setup::firecracker());
-        command.args(["--api-sock", "api.sock", "--level", "Error"]).args(args).current_dir(&jail).env_clear();
-        command.stdin(Stdio::null()).stdout(console.try_clone()?).stderr(console);
-        unsafe {
-            command.pre_exec(move || {
-                let check = |result| if result < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) };
-                libc::setsid();
-                check(libc::setns(namespace.as_raw_fd(), libc::CLONE_NEWNET))?;
-                check(libc::setgroups(1, &kvm))?;
-                check(libc::setgid(uid))?;
-                check(libc::setuid(uid))
-            });
-        }
-        let child = command.spawn().context("could not start Firecracker")?;
-        fs::write(self.dir().join("pid"), child.id().to_string())?;
+        let args = [&["--api-sock", "api.sock", "--level", "Error"], args].concat();
+        let pid = cage::start(cage::Start { vm: self, uid: self.uid(), args: &args, output: console, network: namespace })?;
+        fs::write(self.dir().join("pid"), pid.to_string())?;
         net::publish(self)
     }
 
@@ -306,7 +311,7 @@ impl Vm {
                 let lines: Vec<&str> = log.lines().collect();
                 bail!("the VM did not start:\n{}", lines[lines.len().saturating_sub(15)..].join("\n"));
             }
-            std::thread::sleep(Duration::from_millis(5));
+            std::thread::sleep(Duration::from_millis(1));
         }
         client::call(self, Action::Setup { hostname: self.name.clone(), dns: net::dns() })
     }
@@ -332,6 +337,14 @@ impl Vm {
             unsafe { libc::kill(pid, libc::SIGKILL) };
             self.wait(Duration::from_secs(5));
         }
+        // Takes the process off the list if this is the one that started it, which only the gateway
+        // lives long enough for.
+        if let Some(pid) = fs::read_to_string(self.dir().join("pid")).ok().and_then(|text| text.parse::<i32>().ok()) {
+            unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+            // The number may soon belong to another VM.
+            let _ = fs::remove_file(self.dir().join("pid"));
+        }
+        cage::remove(&self.name);
         let proxy = self.dir().join("proxy.pid");
         if let Some(pid) = fs::read_to_string(&proxy).ok().and_then(|text| text.parse::<i32>().ok()) {
             let line = fs::read_to_string(format!("/proc/{pid}/cmdline")).unwrap_or_default();
@@ -405,7 +418,8 @@ pub fn fork(source: &Vm, names: Vec<String>) -> Result<Vec<String>> {
     let targets: Vec<PathBuf> = clones.iter().map(|clone| clone.vm.jail()).collect();
     save(source, &targets)?;
     for clone in &clones {
-        clone.vm.wake()?;
+        net::up(clone.vm.index, clone.vm.uid(), clone.vm.lan)?;
+        clone.vm.wake(None)?;
     }
     Ok(clones.into_iter().map(|clone| clone.keep()).collect())
 }
@@ -420,8 +434,11 @@ pub fn save(source: &Vm, targets: &[PathBuf]) -> Result<()> {
 }
 
 /// Creates a VM from files that `save` wrote.
-pub fn wake_from(saved: &Path, name: String, template: &Vm, function: &str) -> Result<Vm> {
-    let vm = Vm::create(Some(name), |vm| {
+/// Returns the pages it asks for, if fire gives it its memory.
+pub fn wake_from(saved: &Path, name: String, template: &Vm, function: &str) -> Result<(Vm, Option<memory::Asked>)> {
+    let network = if template.lan { None } else { READY.lock().unwrap().pop() };
+    TAKEN.notify_one();
+    let vm = Vm::create_on(network, Some(name), |vm| {
         *vm = Vm { name: vm.name.clone(), index: vm.index, function: Some(function.into()), ..template.clone() };
     })?;
     let guard = Temporary::owned(vm.clone());
@@ -429,9 +446,80 @@ pub fn wake_from(saved: &Path, name: String, template: &Vm, function: &str) -> R
         fs::hard_link(saved.join(name), vm.jail().join(name))?;
     }
     copy_disk(&saved.join("disk.ext4"), &vm.jail().join("disk.ext4")).context("could not copy the disk")?;
-    vm.wake()?;
+    if network.is_none() {
+        net::up(vm.index, vm.uid(), vm.lan)?;
+    }
+    let asked = vm.wake(Some(saved))?;
     guard.keep();
-    Ok(vm)
+    Ok((vm, asked))
+}
+
+/// Networks that wait for a VM. Making one takes longer than waking up the VM itself.
+static READY: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+static TAKEN: Condvar = Condvar::new();
+const READY_NETWORKS: usize = 4;
+
+/// Keeps the number of a network that no VM has yet.
+fn ready_network(index: u32) -> PathBuf {
+    Path::new(ROOT).join("networks").join(index.to_string())
+}
+
+fn ready_networks() -> Vec<u32> {
+    let files = fs::read_dir(Path::new(ROOT).join("networks")).into_iter().flatten().flatten();
+    files.filter_map(|file| file.file_name().to_str()?.parse().ok()).collect()
+}
+
+fn free_index() -> Result<u32> {
+    let mut used: Vec<u32> = Vm::all()?.iter().map(|vm| vm.index).collect();
+    used.extend(ready_networks());
+    (1..=net::MAX_VMS).find(|index| !used.contains(index)).context("there are too many VMs")
+}
+
+/// Makes new networks as VMs take them. Only the gateway does this.
+pub fn prepare_networks() {
+    loop {
+        let mut ready = READY.lock().unwrap();
+        while ready.len() >= READY_NETWORKS {
+            ready = TAKEN.wait(ready).unwrap();
+        }
+        let empty = ready.is_empty();
+        drop(ready);
+        if !empty {
+            // The VM that took one is waking up, and needs the CPU more.
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        if let Err(error) = prepare_network() {
+            eprintln!("could not prepare a network: {error:#}");
+            std::thread::sleep(Duration::from_secs(5));
+        }
+    }
+}
+
+fn prepare_network() -> Result<()> {
+    let index = {
+        let _lock = lock()?;
+        let index = free_index()?;
+        fs::write(ready_network(index), "")?;
+        index
+    };
+    if let Err(error) = net::up(index, 640_000 + index, false) {
+        drop_network(index);
+        return Err(error);
+    }
+    READY.lock().unwrap().push(index);
+    Ok(())
+}
+
+fn drop_network(index: u32) {
+    net::down(index);
+    let _ = fs::remove_file(ready_network(index));
+}
+
+/// Deletes what an earlier gateway left.
+pub fn drop_networks() {
+    for index in ready_networks() {
+        drop_network(index);
+    }
 }
 
 fn write_snapshot(source: &Vm, targets: &[PathBuf]) -> Result<()> {

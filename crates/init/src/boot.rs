@@ -60,6 +60,11 @@ pub fn mount_root() -> io::Result<()> {
     mount("devpts", "/dev/pts", "devpts", libc::MS_NOSUID | libc::MS_NOEXEC, "mode=0620,ptmxmode=0666,gid=5")?;
     mount("shm", "/dev/shm", "tmpfs", libc::MS_NOSUID | libc::MS_NODEV, "mode=1777")?;
     let _ = mount("cgroup", "/sys/fs/cgroup", "cgroup2", safe, "");
+    for name in ETC {
+        if let Err(error) = in_memory(name) {
+            console(&format!("/etc/{name}: {error}"));
+        }
+    }
     let _ = fs::remove_file("/dev/ptmx");
     for (to, from) in [
         ("pts/ptmx", "/dev/ptmx"),
@@ -77,6 +82,23 @@ pub fn mount_root() -> io::Result<()> {
         libc::setrlimit(libc::RLIMIT_NOFILE, &files);
     }
     loopback()
+}
+
+/// What every VM has its own version of. A copy of a VM rewrites them as it wakes up, which is much
+/// faster in memory than on the disk.
+pub const ETC: [&str; 3] = ["hostname", "hosts", "resolv.conf"];
+
+fn in_memory(name: &str) -> io::Result<()> {
+    fs::create_dir_all("/etc")?;
+    fs::create_dir_all("/dev/fire")?;
+    let (from, to) = (format!("/dev/fire/{name}"), format!("/etc/{name}"));
+    fs::write(&from, "")?;
+    // The image may have a link there, even one that leads nowhere.
+    if fs::symlink_metadata(&to).is_ok_and(|file| !file.is_file()) {
+        fs::remove_file(&to)?;
+    }
+    fs::OpenOptions::new().append(true).create(true).open(&to)?;
+    mount(&from, &to, "", libc::MS_BIND, "")
 }
 
 /// The kernel configures eth0 from its command line, but leaves the loopback interface down.

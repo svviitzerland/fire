@@ -1,10 +1,13 @@
+mod cage;
 mod client;
 mod domain;
 mod functions;
 mod image;
+mod memory;
 mod net;
 mod setup;
 mod vm;
+mod work;
 
 use crate::cli::{unpack, vm_path, Command, Exec, Run, Spec};
 use anyhow::{bail, ensure, Context, Result};
@@ -239,6 +242,7 @@ impl Plan {
             vm.defaults = self.defaults;
             vm.args = self.args;
             vm.detached = detached;
+            vm.lan = self.spec.lan;
         })?;
         // Nothing is left behind if this fails or ends.
         let guard = vm::Temporary::new(&vm);

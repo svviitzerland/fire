@@ -60,7 +60,7 @@ pub fn initrd() -> PathBuf {
 }
 
 pub fn ensure() -> Result<()> {
-    for dir in ["", "bin", "functions", "images", "refs", "tmp", "vms"] {
+    for dir in ["", "bin", "functions", "images", "networks", "refs", "tmp", "vms"] {
         let path = Path::new(ROOT).join(dir);
         fs::create_dir_all(&path)?;
         // Firecracker runs as another user. It may pass through, but not look around.
@@ -77,7 +77,7 @@ pub fn ensure() -> Result<()> {
     if !Path::new("/dev/kvm").exists() {
         bail!("this machine has no /dev/kvm. Turn on virtualization, or nested virtualization if it is a VM");
     }
-    for (program, package) in [("curl", "curl"), ("ip", "iproute2"), ("iptables", "iptables"), ("mkfs.ext4", "e2fsprogs")] {
+    for (program, package) in [("curl", "curl"), ("ip", "iproute2"), ("iptables", "iptables"), ("iptables-restore", "iptables"), ("mkfs.ext4", "e2fsprogs")] {
         tool("sh", &["-c", &format!("command -v {program}")])
             .ok()
             .with_context(|| format!("{program} is missing. Install the package {package}"))?;

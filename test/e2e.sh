@@ -15,6 +15,8 @@ has() { # <what> <part> <text>
   if [[ "$3" == *"$2"* ]]; then echo "ok    $1"; else echo "FAIL  $1: no [$2] in [$3]"; fi
 }
 f() { "$fire" "$@" </dev/null 2>&1; }
+# Runs something next to the VMs, which on a Mac is in the Linux VM.
+linux() { if [[ $(uname) == Darwin ]]; then limactl shell --workdir / fire "$@"; else "$@"; fi; }
 
 basics() {
   check "output" "hi" "$(f run alpine echo hi)"
@@ -25,7 +27,8 @@ basics() {
   has "missing image" "doesn't exist" "$(f run alpine:no-such-tag true)"
   check "env and quotes" "a 'b' \$c" "$(f run -e "X=a 'b' \$c" alpine sh -c 'echo "$X"')"
   check "5 MB of output" "5000000" "$("$fire" run alpine head -c 5000000 /dev/zero </dev/null | wc -c | tr -d ' ')"
-  check "clock" "0" "$(( ($(date +%s) - $(f run alpine date +%s)) / 5 ))"
+  before=$(date +%s); guest=$(f run alpine date +%s); after=$(date +%s)
+  check "clock" 1 "$((guest >= before - 2 && guest <= after + 2))"
   has "4 CPUs and 1 GB" "4 9" "$(f run --cpus 4 -m 1024 alpine sh -c 'echo $(nproc) $(free -m | awk "/Mem/{print \$2}")')"
 }
 images() {
@@ -44,7 +47,18 @@ network() {
   has "logs" "listening on" "$(f logs $id-web)"
   check "no way to another VM" "refused" "$(f exec $id-other sh -c 'for i in $(seq 1 20); do nc -w 1 10.77.0.$((i*4+2)) 80 </dev/null && echo open; done; echo refused')"
   check "40 requests at once" "40" "$(seq 40 | xargs -P 40 -I{} curl -s -m 10 -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18431 | grep -c 200)"
+  check "a limit for its memory" "$((640 << 20))" "$(linux cat /sys/fs/cgroup/fire/$id-web/memory.max </dev/null)"
+  has "Firecracker is locked in" "NoNewPrivs:	1" "$(linux sh -c "cat /proc/\$(head -1 /sys/fs/cgroup/fire/$id-web/cgroup.procs)/status" </dev/null)"
   f rm $id-web $id-other >/dev/null
+  # A server on this machine that only its own network should see.
+  address=$(linux sh -c "ip -4 route get 1.1.1.1 | sed 's/.* src //; s/ .*//; q'" </dev/null)
+  linux timeout 60 python3 -m http.server -d /usr/share 18433 </dev/null >/dev/null 2>&1 & server=$!
+  sleep 2
+  ask() { f run "$@" alpine sh -c "wget -T 4 -qO /dev/null http://$address:18433 && echo open || echo closed" | tail -1; }
+  check "no way to this machine" "closed" "$(ask)"
+  check "unless it is allowed" "open" "$(ask --lan)"
+  check "no way to the metadata of a cloud" "closed" "$(f run --lan alpine sh -c 'nc -w 3 169.254.169.254 80 </dev/null && echo open || echo closed')"
+  kill $server 2>/dev/null
 }
 files() {
   f run -d --name $id-f alpine sleep 1000 >/dev/null
@@ -132,7 +146,6 @@ PY
   has "deploy again" "http://" "$(deploy two)"; wait $loop
   check "no request failed meanwhile" "25" "$(grep -c 200 "$work/codes")"
   has "the new version answers" "two " "$(curl -s -m 20 $url)"
-  linux() { if [[ $(uname) == Darwin ]]; then limactl shell --workdir / fire "$@"; else "$@"; fi; }
   has "a domain" "https://$id.test" "$(f deploy --name $id-fn --max 4 --idle 4 -m 256 -e V=three --domain $id.test "$work/fn")"
   https() { linux curl -sk -m 20 --resolve "$id.test:443:127.0.0.1" -H 'X-Forwarded-For: 6.6.6.6' "$@" "https://$id.test/$id-x"; }
   has "HTTPS leads to the function, with the address of the visitor" "three $id-fn-" "$(https)"
@@ -163,7 +176,27 @@ PY
   check "npm project" "3600000" "$(curl -s -m 20 $base/$id-npm)"
   check "static site" "<h1>static</h1>" "$(curl -s -m 20 $base/$id-site)"
   has "an app that can't start" "app ended" "$(f deploy --name $id-bad alpine false)"
-  ids="$id-echo-py $id-echo-mjs $id-npm $id-site"
+  # Copies of one VM must not repeat each other.
+  cat >"$work/dice.py" <<'PY'
+import random, ssl
+ssl.RAND_bytes(1)
+def handler(event): return f"{random.random()} {ssl.RAND_bytes(8).hex()}"
+PY
+  cat >"$work/dice.mjs" <<'JS'
+import crypto, { randomUUID } from "node:crypto";
+export const handler = () => [crypto.randomBytes(8).toString("hex"), randomUUID(), crypto.randomInt(2 ** 40), Math.random(), globalThis.crypto.randomUUID(), crypto.getRandomValues(new Uint32Array(2)).join()].join(" ");
+JS
+  mkdir "$work/dice"; echo '{"scripts":{"start":"node s.js"}}' >"$work/dice/package.json"
+  echo 'require("http").createServer((q, r) => r.end(require("crypto").randomUUID())).listen(process.env.PORT)' >"$work/dice/s.js"
+  for kind in dice.py dice.mjs dice; do f deploy --name $id-${kind/./-} --idle 1 "$work/$kind" >/dev/null & done; wait $(jobs -p)
+  for kind in dice-py dice-mjs dice; do
+    rolls=$(for i in 1 2 3; do curl -s -m 20 $base/$id-$kind | tr ' ' '\n'; echo; sleep 4; done | grep .)
+    check "copies of $kind have their own random numbers" "$(wc -l <<<"$rolls" | tr -d ' ')" "$(sort -u <<<"$rolls" | wc -l | tr -d ' ')"
+  done
+  f deploy --name $id-dice-py --min 1 --idle 1 "$work/dice.py" >/dev/null; sleep 5
+  has "--min keeps a VM" "1/10" "$(f functions | grep $id-dice-py)"
+  check "no process is left over" "0" "$(linux ps -eo stat,comm </dev/null | grep -c '^Z.*firecracker')"
+  ids="$id-echo-py $id-echo-mjs $id-npm $id-site $id-dice-py $id-dice-mjs $id-dice"
   f serve --stop; has "stopping deletes the VMs" "0/10" "$(f functions | grep $id-echo-py)"
   f undeploy $ids >/dev/null
   f undeploy $id-fn >/dev/null; check "undeploy" "" "$(f functions | grep $id-fn)"
@@ -175,7 +208,8 @@ cleanup() {
   has "its exit code is in the logs" "exited with code 3" "$(f logs $id-short)"
   f rm $id-short >/dev/null
   "$fire" run --name $id-int alpine sleep 1000 </dev/null >"$work/int" 2>&1 & pid=$!
-  sleep 4; has "a foreground VM runs" "running" "$(f ps | grep $id-int)"
+  for i in $(seq 30); do f ps | grep -q "$id-int.*running" && break; sleep 1; done
+  has "a foreground VM runs" "running" "$(f ps | grep $id-int)"
   kill -INT $pid 2>/dev/null; kill -TERM $pid; sleep 4
   check "an interrupted VM is gone" "" "$(f ps | grep $id-int)"
   terminal() { if [[ $(uname) == Darwin ]]; then script -q /dev/null "$fire" run alpine tty; else script -qc "'$fire' run alpine tty" /dev/null; fi; }
@@ -185,7 +219,7 @@ mcp() {
   mkdir -p "$work/mcp"; echo from-host >"$work/mcp/note"
   python3 - <<'PY'
 import json, os, subprocess
-p = subprocess.Popen([os.environ["fire"], "mcp", "--dir", os.environ["work"] + "/mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+p = subprocess.Popen([os.environ["fire"], "mcp", "--dir", os.environ["work"] + "/mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, cwd=os.environ["work"])
 n = 0
 def ask(method, **params):
     global n; n += 1
@@ -209,6 +243,8 @@ has("exec", "héllo", tool("exec", name=vm, command="cat /a/b.txt"))
 has("copy", "", tool("copy", **{"from": "note", "to": vm + ":/note"}))
 has("copied", "from-host", tool("exec", name=vm, command="cat /note"))
 has("copy from outside", "outside", tool("copy", **{"from": "/etc/hosts", "to": vm + ":/x"}), True)
+os.makedirs(os.environ["work"] + "/secret/app"); open(os.environ["work"] + "/secret/app/index.html", "w").write("secret")
+has("deploy from outside", "doesn't exist", tool("deploy", source="secret/app", name=vm + "-s"), True)
 has("timeout", "stopped after 2 seconds", tool("exec", name=vm, command="sleep 99", timeout=2), True)
 has("the command is stopped too", "0", tool("exec", name=vm, command="sleep 2; pgrep -fc '^sleep 99' || true"))
 has("list", vm, tool("list"))

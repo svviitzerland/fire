@@ -4,7 +4,7 @@
 //! it. Like on AWS Lambda, a VM handles one request at a time, and is used again for the next one.
 
 use super::vm::{self, Vm};
-use super::{client, domain, random, table, Plan, ROOT};
+use super::{client, domain, memory, random, table, work::{self, Turn}, Plan, ROOT};
 use crate::cli::Deploy;
 use anyhow::{bail, ensure, Context, Result};
 use fire_proto::Action;
@@ -14,7 +14,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -32,6 +32,8 @@ pub struct Function {
     version: String,
     port: u16,
     max: u32,
+    #[serde(default)]
+    min: u32,
     idle: u64,
     timeout: u64,
     #[serde(default)]
@@ -88,6 +90,42 @@ struct Recipe {
     start: Vec<String>,
 }
 
+const RUNTIMES: [(&str, &str); 4] = [
+    ("python.py", include_str!("../runtimes/python.py")),
+    ("node.mjs", include_str!("../runtimes/node.mjs")),
+    ("random.cjs", include_str!("../runtimes/random.cjs")),
+    ("hooks/sitecustomize.py", include_str!("../runtimes/sitecustomize.py")),
+];
+
+/// All VMs of a function start from the same memory. These let Node and Python notice that, so that
+/// two VMs don't hand out the same random numbers. Programs in other languages ignore them.
+fn add_hooks(env: &mut Vec<String>) {
+    for (key, hook, separator) in [("NODE_OPTIONS", "--require=/fire/random.cjs", " "), ("PYTHONPATH", "/fire/hooks", ":")] {
+        let old = env.iter().rev().find_map(|pair| pair.strip_prefix(key)?.strip_prefix('=')).unwrap_or("");
+        env.push(format!("{key}={}", [hook, old].join(separator).trim_end_matches(separator)));
+    }
+}
+
+const REHEARSAL: &str = "X-Fire-Rehearsal";
+
+/// Wakes up the function once, which shows that it can, and which memory that takes.
+fn rehearse(function: &Function) -> Result<()> {
+    let name = format!("{}-{}-0", function.name, function.version);
+    let (vm, asked) = vm::wake_from(&function.saved(), name, &function.vm, &function.name).context("the saved VM doesn't wake up")?;
+    let answer = client::tcp(&vm, function.port).and_then(|mut guest| {
+        // Our own servers answer this without the handler. Other programs might do real work.
+        if function.vm.args.iter().any(|arg| arg.starts_with("/fire/")) {
+            guest.set_read_timeout(Some(Duration::from_secs(10)))?;
+            write!(guest, "GET / HTTP/1.1\r\nHost: localhost\r\n{REHEARSAL}: 1\r\nConnection: close\r\n\r\n")?;
+            io::copy(&mut guest, &mut io::sink())?;
+        }
+        Ok(())
+    });
+    vm.remove()?;
+    answer?;
+    asked.map_or(Ok(()), |asked| memory::learn(&function.saved(), &asked))
+}
+
 const PYTHON: &str = "python:3.13-slim";
 const NODE: &str = "node:22-slim";
 
@@ -136,6 +174,7 @@ pub fn deploy(options: Deploy) -> Result<()> {
 }
 
 fn try_deploy(mut options: Deploy) -> Result<()> {
+    ensure!(options.min <= options.max, "--min can't be more than --max, which is {}", options.max);
     let path = Path::new(&options.source);
     let path = if path.exists() { Some(path.canonicalize()?) } else { None };
     let name = match options.name {
@@ -170,10 +209,11 @@ fn try_deploy(mut options: Deploy) -> Result<()> {
     options.spec.env.insert(0, format!("PORT={}", options.port));
 
     let version = random(4)?;
-    let plan = Plan::new(options.spec, image, options.args)?;
+    let mut plan = Plan::new(options.spec, image, options.args)?;
+    add_hooks(&mut plan.defaults.env);
     let guard = plan.boot(Some(format!("{name}-{version}")), vec![], true)?;
     let vm = &guard.vm;
-    for (file, text) in [("python.py", include_str!("../runtimes/python.py")), ("node.mjs", include_str!("../runtimes/node.mjs"))] {
+    for (file, text) in RUNTIMES {
         client::write(vm, &format!("/fire/{file}"), text.as_bytes())?;
     }
     if let Some(command) = install {
@@ -199,6 +239,7 @@ fn try_deploy(mut options: Deploy) -> Result<()> {
         version,
         port: options.port,
         max: options.max,
+        min: options.min,
         idle: options.idle,
         timeout: options.timeout,
         domain,
@@ -206,8 +247,9 @@ fn try_deploy(mut options: Deploy) -> Result<()> {
     };
     let saved = function.saved();
     fs::create_dir(&saved)?;
-    let result = vm::save(vm, &[saved.clone()]).and_then(|_| {
+    let result = vm::save(vm, std::slice::from_ref(&saved)).and_then(|_| {
         vm::punch_holes(&saved.join("memory"))?;
+        rehearse(&function)?;
         let file = root().join(format!("{}.json", function.name));
         let new = saved.join("function.json");
         // It can hold secrets from -e.
@@ -224,7 +266,7 @@ fn try_deploy(mut options: Deploy) -> Result<()> {
     if let Some(old) = old {
         let _ = fs::remove_dir_all(old.saved());
     }
-    if gateway_address().is_none() {
+    if gateway_address().is_none() || is_outdated() {
         start_service(None)?;
     }
     let gateway = gateway_address().unwrap_or(DEFAULT);
@@ -258,6 +300,12 @@ fn gateway_address() -> Option<SocketAddr> {
     fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
+/// Whether the gateway in the background is from another version of fire.
+fn is_outdated() -> bool {
+    let program = |path: PathBuf| fs::read(path).ok();
+    Path::new(UNIT).exists() && program(Path::new(ROOT).join("bin/fire")) != std::env::current_exe().ok().and_then(program)
+}
+
 /// Serves functions in the background, and again after the machine restarts.
 pub fn start_service(listen: Option<SocketAddr>) -> Result<()> {
     ensure!(
@@ -278,7 +326,7 @@ pub fn start_service(listen: Option<SocketAddr>) -> Result<()> {
     let unit = format!(
         "[Unit]\nDescription=fire functions\nAfter=network-online.target\nWants=network-online.target\n\n\
          [Service]\nExecStart={} serve --foreground --listen {listen}\nRestart=always\nRestartSec=1\n\
-         KillMode=mixed\nLimitNOFILE=65536\nTasksMax=infinity\n\n[Install]\nWantedBy=multi-user.target\n",
+         KillMode=mixed\nSuccessExitStatus=143\nLimitNOFILE=65536\nTasksMax=infinity\n\n[Install]\nWantedBy=multi-user.target\n",
         program.display()
     );
     fs::write(UNIT, unit)?;
@@ -348,45 +396,126 @@ struct Pool {
     waking: u32,
 }
 
+/// All VMs of all functions.
+static VMS: AtomicUsize = AtomicUsize::new(0);
+
+impl Pool {
+    fn add(&mut self) {
+        self.total += 1;
+        self.waking += 1;
+        VMS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn lose(&mut self, count: usize) {
+        self.total -= count as u32;
+        VMS.fetch_sub(count, Ordering::SeqCst);
+    }
+}
+
 /// One version of a function.
 struct Service {
     function: Function,
     pool: Mutex<Pool>,
     freed: Condvar,
+    /// The first VM, and the memory that it asks for until it has answered.
+    first: Mutex<Option<(String, memory::Asked)>>,
+    learned: AtomicBool,
 }
 
 impl Service {
-    fn acquire(&self) -> Result<Vm> {
-        let deadline = Instant::now() + Duration::from_secs(self.function.timeout);
+    fn acquire(&self, gateway: &Gateway) -> Result<(Vm, Turn)> {
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(self.function.timeout);
         let mut pool = self.pool.lock().unwrap();
         loop {
-            while let Some((vm, _)) = pool.idle.pop() {
-                if vm.is_running() {
-                    return Ok(vm);
-                }
-                pool.total -= 1;
-                let _ = vm.remove();
-            }
-            let enough_memory = free_memory() > ((self.function.vm.memory as u64) << 20) + SPARE_MEMORY;
-            if pool.total < self.function.max && pool.waking < MAX_WAKING && enough_memory {
-                pool.total += 1;
-                pool.waking += 1;
+            let may_wake = pool.total < self.function.max && pool.waking < MAX_WAKING;
+            if may_wake && pool.idle.is_empty() && !self.has_room() {
                 drop(pool);
-                let name = format!("{}-{}", self.function.name, random(4)?);
-                let woken = vm::wake_from(&self.function.saved(), name, &self.function.vm, &self.function.name);
-                let mut pool = self.pool.lock().unwrap();
-                pool.waking -= 1;
-                if woken.is_err() {
-                    pool.total -= 1;
+                let found = gateway.make_room(self);
+                pool = self.pool.lock().unwrap();
+                if found {
+                    continue;
                 }
-                // Another request may wake up a VM now.
-                self.freed.notify_one();
-                return woken;
+            }
+            let can_wake = may_wake && self.has_room();
+            // Memory and CPUs can also come free elsewhere, and nobody tells us about that.
+            let mut pause = Duration::from_millis(500);
+            if can_wake || !pool.idle.is_empty() {
+                if let Some(turn) = Turn::take(start) {
+                    while let Some((vm, _)) = pool.idle.pop() {
+                        if vm.is_running() {
+                            return Ok((vm, turn));
+                        }
+                        pool.lose(1);
+                        let _ = vm.remove();
+                    }
+                    if can_wake {
+                        pool.add();
+                        drop(pool);
+                        return self.wake().map(|vm| (vm, turn));
+                    }
+                    continue;
+                }
+                pause = Duration::from_millis(10);
             }
             let left = deadline.saturating_duration_since(Instant::now());
             ensure!(!left.is_zero(), "all VMs are busy");
-            // Memory can also come free elsewhere, and nobody tells us about that.
-            pool = self.freed.wait_timeout(pool, left.min(Duration::from_millis(500))).unwrap().0;
+            pool = self.freed.wait_timeout(pool, left.min(pause)).unwrap().0;
+        }
+    }
+
+    fn has_room(&self) -> bool {
+        VMS.load(Ordering::SeqCst) < work::most_vms() && free_memory() > ((self.function.vm.memory as u64) << 20) + SPARE_MEMORY
+    }
+
+    /// Wakes up a VM that is already counted.
+    fn wake(&self) -> Result<Vm> {
+        let woken = random(4).and_then(|id| {
+            let name = format!("{}-{id}", self.function.name);
+            vm::wake_from(&self.function.saved(), name, &self.function.vm, &self.function.name)
+        });
+        let mut pool = self.pool.lock().unwrap();
+        pool.waking -= 1;
+        if woken.is_err() {
+            pool.lose(1);
+        }
+        drop(pool);
+        // Another request may wake up a VM now.
+        self.freed.notify_one();
+        let (vm, asked) = woken?;
+        if let Some(asked) = asked.filter(|_| !self.learned.load(Ordering::Relaxed)) {
+            self.first.lock().unwrap().get_or_insert((vm.name.clone(), asked));
+        }
+        Ok(vm)
+    }
+
+    /// Wakes up VMs until there are as many as `--min` asks for.
+    fn fill(&self) {
+        loop {
+            let mut pool = self.pool.lock().unwrap();
+            if pool.total >= self.function.min || !self.has_room() {
+                return;
+            }
+            pool.add();
+            drop(pool);
+            match self.wake() {
+                Ok(vm) => self.release(vm, true),
+                Err(error) => return eprintln!("{}: {error:#}", self.function.name),
+            }
+        }
+    }
+
+    /// After the first answer of the first VM, the next ones can start with all the memory it needed.
+    fn learn(&self, vm: &Vm) {
+        if self.learned.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut first = self.first.lock().unwrap();
+        if let Some((_, asked)) = first.take_if(|(name, _)| *name == vm.name) {
+            self.learned.store(true, Ordering::Relaxed);
+            if let Err(error) = memory::learn(&self.function.saved(), &asked) {
+                eprintln!("{}: {error:#}", self.function.name);
+            }
         }
     }
 
@@ -396,20 +525,20 @@ impl Service {
             self.pool.lock().unwrap().idle.push((vm, Instant::now()));
         } else {
             let _ = vm.remove();
-            self.pool.lock().unwrap().total -= 1;
+            self.pool.lock().unwrap().lose(1);
         }
         self.freed.notify_one();
     }
 
-    /// Deletes VMs that have had nothing to do for some time.
-    fn shrink(&self, limit: Duration) {
+    /// Deletes VMs that have had nothing to do for some time, but keeps some of them.
+    fn shrink(&self, limit: Duration, keep: u32) {
         let old: Vec<Vm> = {
             let mut pool = self.pool.lock().unwrap();
-            let (old, kept) = pool.idle.drain(..).partition(|(_, since)| since.elapsed() >= limit);
-            pool.idle = kept;
-            let old: Vec<(Vm, Instant)> = old;
-            pool.total -= old.len() as u32;
-            old.into_iter().map(|(vm, _)| vm).collect()
+            let spare = pool.total.saturating_sub(keep) as usize;
+            // The ones that have waited longest come first.
+            let old = pool.idle.iter().take_while(|(_, since)| since.elapsed() >= limit).count().min(spare);
+            pool.lose(old);
+            pool.idle.drain(..old).map(|(vm, _)| vm).collect()
         };
         for vm in old {
             let _ = vm.remove();
@@ -443,16 +572,47 @@ impl Gateway {
         if let Some(old) = services.remove(name) {
             std::thread::spawn(move || retire(old));
         }
-        let service = Arc::new(Service { function: function?, pool: Mutex::default(), freed: Condvar::new() });
+        let service = Arc::new(Service {
+            function: function?,
+            pool: Mutex::default(),
+            freed: Condvar::new(),
+            first: Mutex::default(),
+            learned: AtomicBool::default(),
+        });
         services.insert(name.into(), service.clone());
         Some(service)
+    }
+
+    /// Deletes the VM of another function that has had nothing to do for the longest time.
+    fn make_room(&self, asking: &Service) -> bool {
+        let others: Vec<Arc<Service>> = self.services.lock().unwrap().values().cloned().collect();
+        let since = |service: &Arc<Service>| {
+            let pool = service.pool.lock().unwrap();
+            let first = pool.idle.first().filter(|_| pool.total > service.function.min);
+            first.map(|(_, since)| *since)
+        };
+        let others = others.into_iter().filter(|service| !std::ptr::eq(&**service, asking));
+        let Some((_, service)) = others.filter_map(|service| Some((since(&service)?, service))).min_by_key(|(since, _)| *since) else {
+            return false;
+        };
+        let mut pool = service.pool.lock().unwrap();
+        // Another request may have taken it.
+        if pool.idle.is_empty() {
+            return false;
+        }
+        let (vm, _) = pool.idle.remove(0);
+        drop(pool);
+        let _ = vm.remove();
+        // Only now its memory is free.
+        service.pool.lock().unwrap().lose(1);
+        true
     }
 }
 
 /// Deletes the VMs of an old version as they finish.
 fn retire(service: Arc<Service>) {
     while service.pool.lock().unwrap().total > 0 {
-        service.shrink(Duration::ZERO);
+        service.shrink(Duration::ZERO, 0);
         std::thread::sleep(Duration::from_millis(200));
     }
 }
@@ -471,18 +631,26 @@ pub fn serve(listen: SocketAddr) -> Result<()> {
     write!(lock, "{listen}")?;
     // Left from a crash.
     remove_instances();
-    vm::watch(remove_instances);
+    vm::drop_networks();
+    vm::watch(|| {
+        remove_instances();
+        vm::drop_networks();
+    });
+    std::thread::spawn(vm::prepare_networks);
     let gateway = Arc::new(Gateway::default());
     println!("Serving functions on {listen}");
 
     let keeper = gateway.clone();
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(1));
-        let names: Vec<String> = keeper.services.lock().unwrap().keys().cloned().collect();
+        let mut names: Vec<String> = keeper.services.lock().unwrap().keys().cloned().collect();
+        let always = Function::all().unwrap_or_default().into_iter().filter(|function| function.min > 0);
+        names.extend(always.map(|function| function.name).filter(|name| !names.contains(name)).collect::<Vec<_>>());
         for name in names {
             // Also notices functions that were deleted or deployed again.
             if let Some(service) = keeper.service(&name) {
-                service.shrink(Duration::from_secs(service.function.idle));
+                service.shrink(Duration::from_secs(service.function.idle), service.function.min);
+                service.fill();
             }
         }
         for vm in Vm::all().unwrap_or_default().iter().filter(|vm| vm.function.is_some()) {
@@ -574,7 +742,7 @@ fn route(head: &str, client: IpAddr, by_domain: impl Fn(&str) -> Option<String>,
     let client = get("x-forwarded-for").filter(|_| client.is_loopback()).map_or(client.to_string(), str::to_owned);
     let mut out = format!("{method} {path} {version}\r\n");
     for (key, value) in &headers {
-        let dropped = ["connection", "keep-alive", "proxy-connection", "x-forwarded-for"];
+        let dropped = ["connection", "keep-alive", "proxy-connection", "x-forwarded-for", REHEARSAL];
         if !dropped.iter().any(|name| key.eq_ignore_ascii_case(name)) {
             out += &format!("{key}:{value}\r\n");
         }
@@ -594,14 +762,18 @@ fn handle(gateway: &Gateway, client: &TcpStream) -> Result<()> {
     let Some(service) = gateway.service(&target.name) else {
         return answer(client, "404 Not Found", "there is no such function");
     };
-    let vm = match service.acquire() {
-        Ok(vm) => vm,
+    let (vm, turn) = match service.acquire(gateway) {
+        Ok(ready) => ready,
         Err(error) => {
             eprintln!("{}: {error:#}", target.name);
             return answer(client, "503 Service Unavailable", "the function is busy. Try again");
         }
     };
     let result = forward(&vm, &service.function, client, &target.head, &body);
+    if matches!(result, Ok(true)) {
+        service.learn(&vm);
+    }
+    drop(turn);
     service.release(vm, matches!(result, Ok(true)));
     match result {
         Ok(true) => Ok(()),

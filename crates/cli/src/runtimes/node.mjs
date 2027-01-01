@@ -36,7 +36,9 @@ http
         headers: request.headers,
         body: Buffer.concat(chunks).toString(),
       };
-      [status, headers, body] = answer(await handler(event));
+      // Sent while deploying, to see which memory an answer takes.
+      const rehearsal = "x-fire-rehearsal" in request.headers;
+      [status, headers, body] = answer(rehearsal ? "" : await handler(event));
     } catch (error) {
       console.error(error);
     }

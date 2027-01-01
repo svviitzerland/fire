@@ -129,6 +129,9 @@ pub struct Deploy {
     /// Most VMs at once. Each one handles one request at a time
     #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..=1000))]
     pub max: u32,
+    /// VMs that always run, so that no request has to wait for one to start
+    #[arg(long, default_value_t = 0)]
+    pub min: u32,
     /// Seconds until an unused VM is deleted
     #[arg(long, default_value_t = 60)]
     pub idle: u64,
@@ -159,6 +162,10 @@ pub struct Spec {
     /// Largest size of the disk in GiB; only used space takes room
     #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..=2048))]
     pub disk: u32,
+    /// Let it reach this machine and its private network, such as a database there. Without this it
+    /// only reaches the internet
+    #[arg(long)]
+    pub lan: bool,
 }
 
 #[derive(Args, Debug, Serialize, Deserialize)]

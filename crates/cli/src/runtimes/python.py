@@ -1,6 +1,6 @@
 """Serves handler(event) from a file over HTTP. The result can be text, bytes, anything that fits in
 JSON, or what AWS Lambda uses: {"statusCode": 200, "headers": {...}, "body": "..."}."""
-import base64, importlib.util, json, os, sys, traceback
+import base64, importlib.util, json, os, socket, sys, traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qsl, urlsplit
 
@@ -35,8 +35,20 @@ def answer(result):
     return status, headers, body
 
 
+try:
+    from sitecustomize import reseed
+except ImportError:
+    reseed = lambda: None
+name = socket.gethostname()
+
+
 class Server(BaseHTTPRequestHandler):
     def handle_request(self):
+        global name
+        # Every VM has a name of its own, so this one just woke up as a copy.
+        if name != socket.gethostname():
+            name = socket.gethostname()
+            reseed()
         url = urlsplit(self.path)
         body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
         event = {
@@ -47,7 +59,9 @@ class Server(BaseHTTPRequestHandler):
             "body": body.decode("utf-8", "replace"),
         }
         try:
-            status, headers, data = answer(handler(event))
+            # Sent while deploying, to see which memory an answer takes.
+            rehearsal = "x-fire-rehearsal" in event["headers"]
+            status, headers, data = answer(None if rehearsal else handler(event))
         except Exception:
             traceback.print_exc()
             status, headers, data = 500, {"Content-Type": "text/plain"}, b"the function failed\n"
