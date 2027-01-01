@@ -1,0 +1,68 @@
+# A release starts with a tag: git tag v0.1.0 && git push origin v0.1.0
+# Started by hand, it only builds and publishes nothing.
+name: release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, os: ubuntu-latest, target: x86_64-unknown-linux-musl }
+          - { name: linux-arm64, os: ubuntu-latest, target: aarch64-unknown-linux-musl }
+          - { name: mac-arm64, os: macos-latest, target: aarch64-unknown-linux-musl }
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: The tag matches Cargo.toml
+        if: github.ref_type == 'tag'
+        run: |
+          v=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          test "v$v" = "$GITHUB_REF_NAME" || { echo "the tag is $GITHUB_REF_NAME, but Cargo.toml says $v"; exit 1; }
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: ./build.sh
+        env:
+          TARGET: ${{ matrix.target }}
+      - run: tar czf fire-${{ matrix.name }}.tar.gz -C dist fire
+      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        if: github.ref_type == 'tag'
+        with:
+          subject-path: fire-*.tar.gz
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fire-${{ matrix.name }}
+          path: fire-*.tar.gz
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: cd dist && sha256sum fire-*.tar.gz > SHA256SUMS
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "fire $GITHUB_REF_NAME" --generate-notes

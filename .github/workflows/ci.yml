@@ -1,0 +1,52 @@
+name: ci
+
+on:
+  push:
+    branches: [main, dev]
+    paths-ignore: ["site/**", "**.md"]
+  pull_request:
+    paths-ignore: ["site/**", "**.md"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # These machines have /dev/kvm, so this starts real VMs.
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        groups: [basics images network files, forks systems cleanup mcp, functions]
+    name: VMs (${{ matrix.groups }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: ./build.sh
+      - name: Unit tests
+        run: FIRE_INIT=$PWD/target/x86_64-unknown-linux-musl/release/fire-init cargo test --release --locked --target x86_64-unknown-linux-musl -p fire-cli -p fire-proto
+      - run: test/e2e.sh ${{ matrix.groups }}
+
+  mac:
+    name: Mac
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: ./build.sh
+      - name: Unit tests
+        run: FIRE_LINUX=$PWD/dist/fire-linux cargo test --release --locked -p fire-cli -p fire-proto
+      - run: dist/fire --version

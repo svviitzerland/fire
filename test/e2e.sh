@@ -132,12 +132,12 @@ PY
   has "deploy again" "http://" "$(deploy two)"; wait $loop
   check "no request failed meanwhile" "25" "$(grep -c 200 "$work/codes")"
   has "the new version answers" "two " "$(curl -s -m 20 $url)"
-  nginr() { if [[ $(uname) == Darwin ]]; then limactl shell --workdir / fire "$@"; else "$@"; fi; }
+  linux() { if [[ $(uname) == Darwin ]]; then limactl shell --workdir / fire "$@"; else "$@"; fi; }
   has "a domain" "https://$id.test" "$(f deploy --name $id-fn --max 4 --idle 4 -m 256 -e V=three --domain $id.test "$work/fn")"
-  https() { nginr curl -sk -m 20 --resolve "$id.test:443:127.0.0.1" -H 'X-Forwarded-For: 6.6.6.6' "$@" "https://$id.test/$id-x"; }
+  https() { linux curl -sk -m 20 --resolve "$id.test:443:127.0.0.1" -H 'X-Forwarded-For: 6.6.6.6' "$@" "https://$id.test/$id-x"; }
   has "HTTPS leads to the function, with the address of the visitor" "three $id-fn-" "$(https)"
   has "and nobody can fake that" "/$id-x 127.0.0.1" "$(https)"
-  has "HTTP leads to HTTPS" "https://$id.test" "$(nginr curl -s -o /dev/null -w '%{redirect_url}' --resolve "$id.test:80:127.0.0.1" "http://$id.test/")"
+  has "HTTP leads to HTTPS" "https://$id.test" "$(linux curl -s -o /dev/null -w '%{redirect_url}' --resolve "$id.test:80:127.0.0.1" "http://$id.test/")"
   has "a domain has one function" "belongs to" "$(f deploy --name $id-two --domain $id.test "$work/fn")"
   has "deploying again keeps the domain" "https://$id.test" "$(deploy four)"
   f serve -l 127.0.0.1:18601 >/dev/null; has "the domain follows the gateway" "four " "$(https)"
@@ -178,7 +178,8 @@ cleanup() {
   sleep 4; has "a foreground VM runs" "running" "$(f ps | grep $id-int)"
   kill -INT $pid 2>/dev/null; kill -TERM $pid; sleep 4
   check "an interrupted VM is gone" "" "$(f ps | grep $id-int)"
-  check "a terminal" "/dev/pts/0" "$(script -q /dev/null "$fire" run alpine tty 2>/dev/null </dev/null | tr -cd 'a-z0-9/')"
+  terminal() { if [[ $(uname) == Darwin ]]; then script -q /dev/null "$fire" run alpine tty; else script -qc "'$fire' run alpine tty" /dev/null; fi; }
+  check "a terminal" "/dev/pts/0" "$(terminal 2>/dev/null </dev/null | tr -cd 'a-z0-9/')"
 }
 mcp() {
   mkdir -p "$work/mcp"; echo from-host >"$work/mcp/note"
