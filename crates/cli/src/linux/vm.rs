@@ -1,7 +1,7 @@
 //! Each VM has a directory. Root owns it, except `jail`, which is all that its Firecracker process
 //! can write to. Paths in the jail are relative, so a fork finds its own files under the same names.
 
-use super::{cage, client, memory, net, random, setup, tool, ROOT};
+use super::{cage, client, net, random, setup, tool, ROOT};
 use anyhow::{bail, ensure, Context, Result};
 use fire_proto::{Action, Exec};
 use serde::{Deserialize, Serialize};
@@ -83,6 +83,9 @@ pub struct Vm {
 /// On a busy machine that is a VM itself, KVM sometimes fails right when a VM starts, and Firecracker
 /// ends. No program of the user ran by then, so it is safe to try again.
 const TRIES: u32 = 3;
+/// Without async page faults: a program that waits for memory of a saved VM then waits in the usual way,
+/// and not for a message from KVM, which got lost in tests on a VM inside another one.
+const KERNEL_ARGS: &str = "console=ttyS0 quiet loglevel=1 reboot=k panic=1 no-kvmapf rdinit=/init";
 /// Booting takes a second, but far longer next to VMs that keep every CPU busy.
 const BOOT_LIMIT: Duration = Duration::from_secs(120);
 /// Waking up takes a fraction of a second. After this long, the VM hangs.
@@ -280,7 +283,7 @@ impl Vm {
             "boot-source": {
                 "kernel_image_path": setup::kernel(),
                 "initrd_path": setup::initrd(),
-                "boot_args": format!("console=ttyS0 quiet loglevel=1 reboot=k panic=1 rdinit=/init {}{pci}", net::BOOT_ARG),
+                "boot_args": format!("{KERNEL_ARGS} {}{pci}", net::BOOT_ARG),
             },
             "drives": drives,
             "machine-config": { "vcpu_count": self.cpus, "mem_size_mib": self.memory },
@@ -352,7 +355,7 @@ impl Vm {
         let booted = self.booted();
         if booted.exists() {
             for _ in 0..TRIES {
-                if self.take(&booted).and_then(|_| self.network()).and_then(|_| self.wake(None)).is_ok() {
+                if self.take(&booted).and_then(|_| self.network()).and_then(|_| self.wake()).is_ok() {
                     return Ok(());
                 }
                 let died = self.died();
@@ -374,30 +377,23 @@ impl Vm {
 
     /// Next to the image, so that they are deleted together.
     fn booted(&self) -> PathBuf {
-        let build = format!("{}{}{}", setup::firecracker().display(), setup::kernel().display(), setup::init_version());
+        let build = format!("{}{}{}{KERNEL_ARGS}", setup::firecracker().display(), setup::kernel().display(), setup::init_version());
         let build = &super::image::sha256(build.as_bytes())[..8];
         self.base.with_file_name(format!("booted-{build}-{}-{}-{}", self.cpus, self.memory, self.disk))
     }
 
-    /// Starts from the snapshot in the jail. With `fast`, fire hands it the memory it is going to need.
-    fn wake(&self, fast: Option<&Path>) -> Result<Option<memory::Asked>> {
+    /// Starts from the snapshot in the jail. Firecracker reads the memory from the file as the VM needs it.
+    /// Handing it over through userfaultfd takes half the time, but about one VM in a hundred hung for
+    /// good that way on a busy server.
+    fn wake(&self) -> Result<()> {
         self.own(&self.jail().join("disk.ext4"))?;
         self.launch(&[])?;
-        let asked = match fast {
-            Some(saved) => memory::serve(&self.jail(), self.uid(), saved)?,
-            None => None,
-        };
-        let backend = match asked {
-            Some(_) => json!({ "backend_type": "Uffd", "backend_path": memory::SOCKET }),
-            None => json!({ "backend_type": "File", "backend_path": "memory" }),
-        };
         self.api("PUT", "/snapshot/load", json!({
             "snapshot_path": "state",
-            "mem_backend": backend,
+            "mem_backend": { "backend_type": "File", "backend_path": "memory" },
             "resume_vm": true,
         }))?;
-        self.ready(WAKE_LIMIT)?;
-        Ok(asked)
+        self.ready(WAKE_LIMIT)
     }
 
     /// Starts Firecracker in the VM's network.
@@ -499,6 +495,10 @@ impl Vm {
 
     /// The disk goes too, so there is no reason to stop it gently, unless it has data that stays.
     pub fn remove(&self) -> Result<()> {
+        // Somebody else deleted it, and a new VM may have its number and network by now.
+        if !self.dir().join("vm.json").exists() {
+            return Ok(());
+        }
         if self.data.is_some() {
             let _ = self.stop();
         }
@@ -563,7 +563,7 @@ pub fn fork(source: &Vm, names: Vec<String>) -> Result<Vec<String>> {
     save(source, &targets)?;
     for clone in &clones {
         clone.vm.network()?;
-        clone.vm.wake(None)?;
+        clone.vm.wake()?;
     }
     Ok(clones.into_iter().map(|clone| clone.keep()).collect())
 }
@@ -635,8 +635,7 @@ pub fn save_booted(base: &Path, size: &[String]) -> Result<()> {
 }
 
 /// Creates a VM from files that `save` wrote.
-/// Returns the pages it asks for, if fire gives it its memory.
-pub fn wake_from(saved: &Path, name: String, template: &Vm, function: &str) -> Result<(Vm, Option<memory::Asked>)> {
+pub fn wake_from(saved: &Path, name: String, template: &Vm, function: &str) -> Result<Vm> {
     let start = Instant::now();
     for _ in 1..TRIES {
         match wake_once(saved, name.clone(), template, function) {
@@ -647,7 +646,7 @@ pub fn wake_from(saved: &Path, name: String, template: &Vm, function: &str) -> R
     wake_once(saved, name, template, function)
 }
 
-fn wake_once(saved: &Path, name: String, template: &Vm, function: &str) -> Result<(Vm, Option<memory::Asked>)> {
+fn wake_once(saved: &Path, name: String, template: &Vm, function: &str) -> Result<Vm> {
     let network = if template.lan || template.offline { None } else { READY.lock().unwrap().pop() };
     TAKEN.notify_one();
     let vm = Vm::create_on(network, Some(name), |vm| {
@@ -666,14 +665,14 @@ fn wake_once(saved: &Path, name: String, template: &Vm, function: &str) -> Resul
     if boots {
         vm.boot()?;
         guard.keep();
-        return Ok((vm, None));
+        return Ok(vm);
     }
     if network.is_none() {
         vm.network()?;
     }
-    let asked = vm.wake(Some(saved))?;
+    vm.wake()?;
     guard.keep();
-    Ok((vm, asked))
+    Ok(vm)
 }
 
 /// Networks that wait for a VM. Making one takes longer than waking up the VM itself.

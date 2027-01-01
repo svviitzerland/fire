@@ -74,9 +74,9 @@ Measured on January 1, 2027, with a Python handler:
 
 | | Small server (AWS c8i-flex.large, 2 CPUs) | M5 Mac (VMs inside a VM) |
 | --- | --- | --- |
-| First request, from zero | 59 ms | 0.33 s |
+| First request, from zero | 107 ms | 0.33 s |
 | Next requests | 2 ms | 3 ms |
-| 20 callers at once | 344 requests/s | 745 requests/s |
+| 20 callers at once | 309 requests/s | 745 requests/s |
 
 On that server, `fire run` starts a new VM, prints a line of Python and cleans up in 198 ms. `docker run` takes
 228 ms, microsandbox 648 ms and smolvm 1585 ms. [More about the numbers](https://svviitzerland.github.io/fire/docs.html#speed)
@@ -194,8 +194,7 @@ Linux:  fire ──────────────────────�
 
 - **Images** become read-only ext4 disks that VMs share. Each VM writes to a disk of its own.
 - **The "OS"** is the official Firecracker kernel, a tiny init written in Rust, and the files of the image.
-- **Starting fast:** the first VM of an image boots and is saved. The others wake up from that. fire also remembers
-  which memory a function needs to answer, and hands it over at once.
+- **Starting fast:** the first VM of an image boots and is saved. The others wake up from that.
 - **Every VM** has its own network. It reaches the internet, but not your server, your local network or other VMs.
   `--lan` lets it in, for example to a database on the same server. `--offline` cuts it off from everything.
 - **Every Firecracker process** runs as its own unprivileged user, can only open its own files (Landlock), and has a

@@ -6,7 +6,6 @@ mod domain;
 mod functions;
 mod image;
 mod layers;
-mod memory;
 mod net;
 mod project;
 mod schedule;

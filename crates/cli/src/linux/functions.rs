@@ -4,7 +4,7 @@
 //! it. Like on AWS Lambda, a VM handles one request at a time, and is used again for the next one.
 
 use super::vm::{self, Vm};
-use super::{client, data, docker, domain, layers, memory, project, random, schedule, table, work::{self, Turn}, Plan, ROOT};
+use super::{client, data, docker, domain, layers, project, random, schedule, table, work::{self, Turn}, Plan, ROOT};
 use crate::cli::{Deploy, Spec};
 use anyhow::{bail, ensure, Context, Result};
 use fire_proto::Action;
@@ -14,7 +14,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -145,10 +145,10 @@ const REHEARSAL: &str = "X-Fire-Rehearsal";
 /// Only requests that fire makes by itself have this.
 const SCHEDULE: &str = "X-Fire-Schedule";
 
-/// Wakes up the function once, which shows that it can, and which memory that takes.
+/// Wakes up the function once, which shows that it can.
 fn rehearse(function: &Function) -> Result<()> {
     let name = format!("{}-{}-0", function.name, function.version);
-    let (vm, asked) = vm::wake_from(&function.saved(), name, &function.vm, &function.name).context("the saved VM doesn't wake up")?;
+    let vm = vm::wake_from(&function.saved(), name, &function.vm, &function.name).context("the saved VM doesn't wake up")?;
     let answer = client::tcp(&vm, function.port).and_then(|mut guest| {
         // Our own servers answer this without the handler. Other programs might do real work.
         if function.vm.args.iter().any(|arg| arg.starts_with("/fire/")) {
@@ -159,8 +159,7 @@ fn rehearse(function: &Function) -> Result<()> {
         Ok(())
     });
     vm.remove()?;
-    answer?;
-    asked.map_or(Ok(()), |asked| memory::learn(&function.saved(), &asked))
+    answer
 }
 
 fn name_of(source: &str) -> String {
@@ -654,9 +653,6 @@ struct Service {
     function: Function,
     pool: Mutex<Pool>,
     freed: Condvar,
-    /// The first VM, and the memory that it asks for until it has answered.
-    first: Mutex<Option<(String, memory::Asked)>>,
-    learned: AtomicBool,
 }
 
 impl Service {
@@ -729,8 +725,8 @@ impl Service {
             let name = format!("{}-{id}", self.function.name);
             let woken = vm::wake_from(&self.function.saved(), name, &self.function.vm, &self.function.name)?;
             if let Some(dir) = &self.function.vm.data {
-                if let Err(error) = self.start_app(&woken.0, dir) {
-                    let _ = woken.0.remove();
+                if let Err(error) = self.start_app(&woken, dir) {
+                    let _ = woken.remove();
                     return Err(error);
                 }
             }
@@ -744,11 +740,7 @@ impl Service {
         drop(pool);
         // Another request may wake up a VM now.
         self.freed.notify_one();
-        let (vm, asked) = woken?;
-        if let Some(asked) = asked.filter(|_| !self.learned.load(Ordering::Relaxed)) {
-            self.first.lock().unwrap().get_or_insert((vm.name.clone(), asked));
-        }
-        Ok(vm)
+        woken
     }
 
     fn start_app(&self, vm: &Vm, dir: &str) -> Result<()> {
@@ -775,20 +767,6 @@ impl Service {
             match self.wake() {
                 Ok(vm) => self.release(vm, true),
                 Err(error) => return eprintln!("{}: {error:#}", self.function.name),
-            }
-        }
-    }
-
-    /// After the first answer of the first VM, the next ones can start with all the memory it needed.
-    fn learn(&self, vm: &str) {
-        if self.learned.load(Ordering::Relaxed) {
-            return;
-        }
-        let mut first = self.first.lock().unwrap();
-        if let Some((_, asked)) = first.take_if(|(name, _)| name == vm) {
-            self.learned.store(true, Ordering::Relaxed);
-            if let Err(error) = memory::learn(&self.function.saved(), &asked) {
-                eprintln!("{}: {error:#}", self.function.name);
             }
         }
     }
@@ -863,8 +841,6 @@ impl Gateway {
             function: function?,
             pool: Mutex::default(),
             freed: Condvar::new(),
-            first: Mutex::default(),
-            learned: AtomicBool::default(),
         });
         services.insert(name.into(), service.clone());
         Some(service)
@@ -1023,11 +999,7 @@ fn call(gateway: &Gateway, name: &str, every: &str) -> Result<u32> {
         String::from_utf8_lossy(&head).split(' ').nth(1).and_then(|status| status.parse().ok()).context("it sent no answer")
     }();
     drop(turn);
-    let name = vm.name.clone();
     service.release(vm, result.is_ok());
-    if result.is_ok() {
-        service.learn(&name);
-    }
     result
 }
 
@@ -1121,11 +1093,7 @@ fn handle(gateway: &Gateway, client: &TcpStream) -> Result<()> {
     };
     let result = forward(&vm, &service.function, client, &target.head, &body);
     drop(turn);
-    let name = vm.name.clone();
     service.release(vm, matches!(result, Ok(true)));
-    if matches!(result, Ok(true)) {
-        service.learn(&name);
-    }
     match result {
         Ok(true) => Ok(()),
         Ok(false) => answer(client, "504 Gateway Timeout", "the function took too long or sent no answer"),

@@ -4,7 +4,7 @@
 //!
 //! It starts inside of its cgroup. Moving it there afterwards takes the kernel several milliseconds.
 
-use super::{memory, setup, vm::Vm};
+use super::{setup, vm::Vm};
 use anyhow::{ensure, Context, Result};
 use std::ffi::CString;
 use std::fs::{self, File};
@@ -46,7 +46,7 @@ pub fn start(start: Start) -> Result<i32> {
     let mut args: Vec<_> = args.iter().map(|arg| arg.as_ptr()).collect();
     args.push(std::ptr::null());
     let kvm = std::os::unix::fs::MetadataExt::gid(&fs::metadata("/dev/kvm").context("this machine has no /dev/kvm")?);
-    let groups = [kvm, memory::GROUP];
+    let groups = [kvm];
     let nothing = File::open("/dev/null")?;
     let (mut errors, report) = std::io::pipe()?;
 
@@ -155,7 +155,7 @@ fn files(vm: &Vm) -> Result<Option<OwnedFd>> {
     for path in [&vm.base, &setup::kernel(), &setup::initrd(), &vm.dir().join("config.json")] {
         allow(path, READ)?;
     }
-    for path in ["/dev/kvm", "/dev/net/tun", "/dev/userfaultfd"] {
+    for path in ["/dev/kvm", "/dev/net/tun"] {
         allow(Path::new(path), READ | WRITE | DEVICE)?;
     }
     // It reads the sizes of the CPU caches there, to tell the guest.
