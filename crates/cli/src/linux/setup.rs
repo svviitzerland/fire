@@ -55,6 +55,11 @@ pub fn kernel() -> PathBuf {
     Path::new(ROOT).join(format!("bin/vmlinux-{KERNEL}-{KERNEL_BUILD}"))
 }
 
+/// Changes with every change of our init.
+pub fn init_version() -> String {
+    super::image::sha256(INIT)
+}
+
 pub fn initrd() -> PathBuf {
     Path::new(ROOT).join("bin/initrd")
 }

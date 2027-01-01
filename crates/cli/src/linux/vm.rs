@@ -72,6 +72,9 @@ pub struct Vm {
     pub lan: bool,
     #[serde(default)]
     pub offline: bool,
+    /// Nobody asked for this VM, so nobody needs to see it.
+    #[serde(default)]
+    pub hidden: bool,
 }
 
 fn vms() -> PathBuf {
@@ -170,6 +173,7 @@ impl Vm {
             function: None,
             lan: false,
             offline: false,
+            hidden: false,
         };
         fill(&mut vm);
         // What an interrupted fire may have left.
@@ -283,7 +287,42 @@ impl Vm {
         net::up(self.index, self.uid(), reach)
     }
 
-    /// Starts from the snapshot in the jail. With `fast`, fire hands it the memory it is going to need.
+    /// Gets its own copy of files that `save` wrote.
+    fn take(&self, saved: &Path) -> Result<()> {
+        for name in ["memory", "state"] {
+            fs::hard_link(saved.join(name), self.jail().join(name))?;
+        }
+        copy_disk(&saved.join("disk.ext4"), &self.jail().join("disk.ext4")).context("could not copy the disk")
+    }
+
+    /// Starts a new VM. Booting is the same for all VMs of an image and a size, so only the first one
+    /// does it, and the others wake up from what it saved then.
+    pub fn start_up(&self) -> Result<()> {
+        let booted = self.booted();
+        if booted.exists() {
+            if self.take(&booted).and_then(|_| self.network()).and_then(|_| self.wake(None)).is_ok() {
+                return Ok(());
+            }
+            // Made on another kind of CPU, for example.
+            let _ = fs::remove_dir_all(&booted);
+            self.kill();
+            let _ = fs::remove_file(self.jail().join("disk.ext4"));
+        }
+        // Only saves time later, so it may fail.
+        if self.memory <= 2048 && !self.hidden {
+            let _ = prepare_booted(&self.base, [self.cpus as u32, self.memory, self.disk]);
+        }
+        self.boot()
+    }
+
+    /// Next to the image, so that they are deleted together.
+    fn booted(&self) -> PathBuf {
+        let build = format!("{}{}{}", setup::firecracker().display(), setup::kernel().display(), setup::init_version());
+        let build = &super::image::sha256(build.as_bytes())[..8];
+        self.base.with_file_name(format!("booted-{build}-{}-{}-{}", self.cpus, self.memory, self.disk))
+    }
+
+    /// Starts from the snapshot in the jail. With    /// Starts from the snapshot in the jail. With `fast`, fire hands it the memory it is going to need.
     fn wake(&self, fast: Option<&Path>) -> Result<Option<memory::Asked>> {
         self.own(&self.jail().join("disk.ext4"))?;
         self.launch(&[])?;
@@ -450,6 +489,52 @@ pub fn save(source: &Vm, targets: &[PathBuf]) -> Result<()> {
     saved
 }
 
+/// CPUs, memory and disk of a VM if nobody says something else.
+pub const USUAL: [u32; 3] = [2, 512, 10];
+
+/// Lets another process save a booted VM, which takes longer than anybody wants to wait.
+pub fn prepare_booted(base: &Path, size: [u32; 3]) -> Result<()> {
+    let mut command = std::process::Command::new(std::env::current_exe()?);
+    command.arg("--save-booted").arg(base).args(size.map(|number| number.to_string()));
+    let nothing = std::process::Stdio::null;
+    command.current_dir("/").stdin(nothing()).stdout(nothing()).stderr(nothing());
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(&mut command, || {
+            libc::setsid();
+            libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+            Ok(())
+        });
+    }
+    command.spawn()?;
+    Ok(())
+}
+
+/// Boots a VM of this image and size, and saves it for `start_up`.
+pub fn save_booted(base: &Path, size: &[String]) -> Result<()> {
+    // One at a time. They only use what is left of the CPU and the disk.
+    // The VM that somebody waits for right now goes first.
+    std::thread::sleep(Duration::from_secs(2));
+    let lock = File::create(Path::new(ROOT).join("booted.lock"))?;
+    lock.lock()?;
+    let vm = Vm::create(None, |vm| {
+        vm.base = base.to_owned();
+        vm.hidden = true;
+    })?;
+    let mut guard = Temporary::new(&vm);
+    (guard.vm.cpus, guard.vm.memory, guard.vm.disk) = (size[0].parse()?, size[1].parse()?, size[2].parse()?);
+    let (vm, booted) = (&guard.vm, guard.vm.booted());
+    if booted.exists() {
+        return Ok(());
+    }
+    vm.boot()?;
+    let new = booted.with_file_name("booted-new");
+    let _ = fs::remove_dir_all(&new);
+    fs::create_dir(&new)?;
+    save(vm, std::slice::from_ref(&new))?;
+    punch_holes(&new.join("memory"))?;
+    Ok(fs::rename(new, booted)?)
+}
+
 /// Creates a VM from files that `save` wrote.
 /// Returns the pages it asks for, if fire gives it its memory.
 pub fn wake_from(saved: &Path, name: String, template: &Vm, function: &str) -> Result<(Vm, Option<memory::Asked>)> {
@@ -459,10 +544,7 @@ pub fn wake_from(saved: &Path, name: String, template: &Vm, function: &str) -> R
         *vm = Vm { name: vm.name.clone(), index: vm.index, function: Some(function.into()), ..template.clone() };
     })?;
     let guard = Temporary::owned(vm.clone());
-    for name in ["memory", "state"] {
-        fs::hard_link(saved.join(name), vm.jail().join(name))?;
-    }
-    copy_disk(&saved.join("disk.ext4"), &vm.jail().join("disk.ext4")).context("could not copy the disk")?;
+    vm.take(saved)?;
     if network.is_none() {
         vm.network()?;
     }

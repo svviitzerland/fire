@@ -27,6 +27,7 @@ pub fn main() -> Result<i32> {
     // Commands that fire runs itself.
     match args.get(1).map(String::as_str) {
         Some("--unpack-layer") => return image::unpack_layer(Path::new(&args[2])).map(|_| 0),
+        Some("--save-booted") => return vm::save_booted(Path::new(&args[2]), &args[3..]).map(|_| 0),
         Some("--proxy") => return net::proxy(&args[2], &args[3..]).map(|_| 0),
         _ => {}
     }
@@ -100,7 +101,8 @@ fn dispatch(command: Command) -> Result<i32> {
         Command::Undeploy { names } => functions::undeploy(&names).map(|_| 0),
         Command::Mcp { .. } => unreachable!("main handles it"),
         Command::Pull { image } => {
-            image::get(&image, true)?;
+            let disk = image::get(&image, true)?.disk;
+            let _ = vm::prepare_booted(&disk, vm::USUAL);
             image::prune(None)?;
             println!("{image} is ready. Try: fire run {image}");
             Ok(0)
@@ -127,6 +129,7 @@ fn each(names: &[String], action: impl Fn(Vm) -> Result<()>) -> Result<i32> {
 fn ps() -> Result<i32> {
     let rows: Vec<[String; 4]> = Vm::all()?
         .into_iter()
+        .filter(|vm| !vm.hidden)
         .map(|vm| {
             let state = if vm.is_running() { "running" } else { "stopped" };
             let ports: Vec<_> = vm.ports.iter().map(Port::to_string).collect();
@@ -252,7 +255,7 @@ impl Plan {
         })?;
         // Nothing is left behind if this fails or ends.
         let guard = vm::Temporary::new(&vm);
-        vm.boot()?;
+        vm.start_up()?;
         for (from, to) in self.copies {
             client::copy_in(&vm, Path::new(&from), &to)?;
         }

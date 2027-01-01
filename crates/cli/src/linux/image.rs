@@ -347,7 +347,11 @@ pub fn remove(text: &str) -> Result<()> {
     let reference = Name::parse(text)?.reference();
     let (hash, _) = read_reference(&reference).ok().with_context(|| format!("{text} isn't downloaded"))?;
     let disk = Path::new(ROOT).join("images").join(&hash).join("disk.ext4");
-    if let Some(vm) = Vm::all()?.into_iter().find(|vm| vm.base == disk) {
+    for vm in Vm::all()?.into_iter().filter(|vm| vm.base == disk) {
+        if vm.hidden {
+            let _ = vm.remove();
+            continue;
+        }
         bail!("{} uses {text}. Delete it first with: fire rm {}", vm.name, vm.name);
     }
     if let Some(name) = Function::using(&disk)? {

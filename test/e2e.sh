@@ -25,6 +25,10 @@ basics() {
   check "stderr is separate" "" "$("$fire" run alpine sh -c 'echo x >&2' </dev/null 2>/dev/null)"
   printf '# note\nA="1 2"\nexport B=two\n' >"$work/.env"
   check "a file with variables" "1 2 two x" "$(f run --env-file "$work/.env" -e C=x alpine sh -c 'echo $A $B $C')"
+  for i in $(seq 60); do linux sudo sh -c "ls -d /var/lib/fire/images/*/booted-*-3-300-10" </dev/null >/dev/null 2>&1 && break; f run --cpus 3 -m 300 alpine true; sleep 1; done
+  check "a saved boot has the right size, clock and name" "3 2 1" "$(f run --cpus 3 -m 300 alpine sh -c 'echo $(nproc) $(($(free -m | awk "/Mem/{print \$2}") / 100)) $(($(date +%s) > 1700000000))')"
+  check "and its own random numbers" 3 "$(for i in 1 2 3; do f run --cpus 3 -m 300 alpine sh -c 'head -c 8 /dev/urandom | base64'; done | sort -u | wc -l | tr -d ' ')"
+  check "nobody sees the VM that saves it" "0" "$(f ps | grep -c 'vm-.* stopped')"
   has "missing command" "nope" "$(f run alpine nope)"
   has "missing image" "doesn't exist" "$(f run alpine:no-such-tag true)"
   check "env and quotes" "a 'b' \$c" "$(f run -e "X=a 'b' \$c" alpine sh -c 'echo "$X"')"
