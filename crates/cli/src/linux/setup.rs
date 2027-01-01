@@ -27,11 +27,11 @@ const FIRECRACKER_SHA256: &str = "400ed33374acad0ab938d0462bfcc4b86a972ea0ae36c8
 #[cfg(target_arch = "x86_64")]
 const KERNEL_SHA256: &str = "af348226aa2a25b846156150d5cdb5dae3bf2a022f1db176e3a2b9a3249817bf";
 
-const NGINR: &str = "v0.7.4";
+const NGINR: &str = "v0.7.5";
 #[cfg(target_arch = "aarch64")]
-const NGINR_SHA256: &str = "b12f867f5ff72815aea8c505421c365033e8497b9f0cf7c57181357016d1be4d";
+const NGINR_SHA256: &str = "cb8e7cc6e61b1bbd4d712eee67be6524f4fa385b2fc84788f036303a39f42849";
 #[cfg(target_arch = "x86_64")]
-const NGINR_SHA256: &str = "781bdf0a1b256f3f411b1c5e24a337178f84ac39c7e5504cb479ddccc6e683eb";
+const NGINR_SHA256: &str = "0362e5e2da92dba985a3bcdcb871aa1149010910d711b2610f3e8ad152f22988";
 
 pub fn nginr() -> PathBuf {
     Path::new(ROOT).join(format!("bin/nginr-{NGINR}"))
