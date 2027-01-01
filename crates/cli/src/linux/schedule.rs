@@ -42,7 +42,7 @@ pub fn check(text: &str) -> Result<()> {
 pub fn is_due(text: &str, now: &Minute) -> Result<bool> {
     let fields: Vec<&str> = text.split_whitespace().collect();
     if let [interval] = fields[..] {
-        return Ok(now.total % minutes(interval)? == 0);
+        return Ok(now.total.is_multiple_of(minutes(interval)?));
     }
     ensure!(fields.len() == 5, "--every needs something like 10m, 2h or 1d, or five fields like cron: \"0 3 * * *\"");
     let minute = matches(fields[0], now.minute, 0, 59)?;
@@ -85,7 +85,7 @@ fn matches(field: &str, value: u32, low: u32, high: u32) -> Result<bool> {
         };
         let step: u32 = step.unwrap_or("1").parse().with_context(wrong)?;
         ensure!(low <= from && from <= to && to <= high && step > 0, wrong());
-        found |= (from..=to).contains(&value) && (value - from) % step == 0;
+        found |= (from..=to).contains(&value) && (value - from).is_multiple_of(step);
     }
     Ok(found)
 }
