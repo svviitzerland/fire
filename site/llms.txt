@@ -16,11 +16,11 @@ fire is new. Run your own code with it, not code of strangers. It runs on one se
 
 ## Install
 
-Needs Rust, and Linux with /dev/kvm (x86_64 or arm64), or a Mac with an M3 or newer, macOS 15 or newer and Lima (`brew install lima`).
+Needs Linux with /dev/kvm (x86_64 or arm64), or a Mac with an M3 or newer, macOS 15 or newer and Lima (`brew install lima`).
 
-    git clone https://github.com/svviitzerland/fire && cd fire && ./build.sh install
+    curl -fsSL https://raw.githubusercontent.com/svviitzerland/fire/main/install.sh | sh
 
-This installs `~/.local/bin/fire`. On Linux, fire asks for root through sudo.
+This installs `/usr/local/bin/fire` and may ask for a password. `FIRE_INSTALL_DIR=$HOME/.local/bin` picks another folder. On Linux, fire asks for root through sudo.
 
 ## Functions
 

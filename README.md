@@ -33,13 +33,14 @@ root@vm-3fa2c1:/#
 
 ## Install
 
-You need [Rust](https://rustup.rs), and on a Mac also [Lima](https://lima-vm.io) (`brew install lima`).
-
 ```sh
-git clone https://github.com/svviitzerland/fire && cd fire && ./build.sh install
+curl -fsSL https://raw.githubusercontent.com/svviitzerland/fire/main/install.sh | sh
 ```
 
-Works on Macs with an M3 or newer (macOS 15+), and on Linux with `/dev/kvm`.
+Works on Linux with `/dev/kvm`, and on Macs with an M3 or newer (macOS 15+). A Mac also needs
+[Lima](https://lima-vm.io) (`brew install lima`).
+
+To build it yourself, get [Rust](https://rustup.rs) and run `./build.sh install`.
 
 ## Functions
 
