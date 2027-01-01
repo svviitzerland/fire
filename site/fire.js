@@ -131,6 +131,7 @@ const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
     [['$', 'fire deploy hello.py --domain api.example.com'], ['i', 'Starting the app...', 900], ['i', 'Getting a certificate...', 1100], ['b', 'https://api.example.com', 500]],
     [['$', 'fire run ubuntu'], ['i', 'root@vm-3fa2c1:/# rm -rf --no-preserve-root /', 1100], ['i', 'root@vm-3fa2c1:/# exit', 1400], ['b', 'It was only a match. Your server is fine.', 500]],
     [['$', 'fire fork web test-1 test-2'], ['b', 'test-1', 900], ['b', 'test-2', 200], ['i', 'Same memory, same programs, still running.', 500]],
+    [['$', 'claude mcp add fire -- fire mcp --dir "$PWD"'], ['i', 'You: run this script in a clean Ubuntu and tell me what breaks', 1000], ['i', 'Claude: starts a machine, runs it, throws it away', 1500], ['b', 'Your computer stays as it is.', 700]],
   ];
   const [box, out, run, picks] = [$('.box'), $('.box pre'), $('.again'), [...document.querySelectorAll('.pick button')]];
   const wait = ms => new Promise(done => setTimeout(done, ms));

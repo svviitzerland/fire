@@ -1,0 +1,77 @@
+# fire
+
+> A command line tool that runs Firecracker microVMs on your own server or Mac. It puts code online like AWS Lambda (each function runs in virtual machines that start on demand and stop when unused), and starts whole machines from Docker images.
+
+fire is new. Run your own code with it, not code of strangers. It runs on one server.
+
+## Install
+
+Needs Rust, and Linux with /dev/kvm (x86_64 or arm64), or a Mac with an M3 or newer, macOS 15 or newer and Lima (`brew install lima`).
+
+    git clone https://github.com/svviitzerland/fire && cd fire && ./build.sh install
+
+This installs `~/.local/bin/fire`. On Linux, fire asks for root through sudo.
+
+## Functions
+
+    fire deploy hello.py                                   # file with a handler: .py, .js or .mjs
+    fire deploy ./my-app                                   # folder with package.json, main.py, app.py, server.py or index.html
+    fire deploy --port 80 nginrhq/nginr                    # Docker image
+    fire deploy hello.py --domain api.example.com          # HTTPS at your domain, only on a Linux server
+    fire functions                                         # list with URLs
+    fire logs hello
+    fire undeploy hello
+
+Options of deploy: --name, --domain, --port (8000), --max VMs (10), --idle seconds until an unused VM is deleted (60), --timeout seconds for a request (30), -e KEY=VALUE, -m MiB (512), --cpus (2).
+
+- `deploy` prints the URL, such as http://hello.localhost:8000. Deploying the same name again updates it without dropping requests.
+- A server in a folder or image has to listen on all addresses at the port in $PORT.
+- A Python folder installs requirements.txt, a Node folder runs `npm start`.
+- A handler gets `event` with method, path, query, headers and body. It returns text, JSON, or {"statusCode": 200, "headers": {}, "body": ""}.
+
+      def handler(event):
+          return {"hello": event["query"].get("name", "world")}
+
+      export const handler = async (event) => ({ hello: event.query.name ?? "world" })
+
+- Each VM handles one request at a time. Files written in a function are lost when its VM stops.
+- All copies start from one saved VM, with the same keys and random seeds. Do not open database connections before the first request.
+- `--domain` needs a domain that points at the server, and free ports 80 and 443 or an nginr that runs there. nginr gets the certificate.
+
+## Virtual machines
+
+    fire run ubuntu                                        # shell in a new VM, deleted on exit
+    fire run python python -c 'print(42)'                  # one command
+    fire run --copy . node npm test                        # copies the folder to /app first
+    fire run -d --name web -p 8080:80 nginrhq/nginr        # keeps running
+    fire ps
+    fire sh web
+    fire exec web COMMAND
+    fire cp ./app web:/app
+    fire logs -f web
+    fire fork web copy-1 copy-2                            # clones with memory and processes, only for VMs started with -d
+    fire stop web
+    fire start web
+    fire rm web
+    fire images | fire pull IMAGE | fire rmi IMAGE
+
+Options of run go before the image: -d, --name, -p HOST:GUEST, -e KEY=VALUE, --copy SRC[:DEST], -w DIR, --cpus (2), -m MiB (512), --disk GiB (10).
+
+## Use from AI
+
+`fire mcp --dir FOLDER` is an MCP server on stdin and stdout. It can copy files only from and to that folder.
+
+    claude mcp add fire -- fire mcp --dir "$PWD"
+    codex mcp add fire -- fire mcp --dir "$PWD"
+
+Tools: run, exec, write_file, copy, list, logs, fork, stop, start, remove, deploy, functions, undeploy.
+
+## Not there (yet)
+
+Private images, Dockerfile builds, shared folders, IPv6, schedules, queues, several servers, the event formats of AWS Lambda.
+
+## More
+
+- [README](https://raw.githubusercontent.com/svviitzerland/fire/main/README.md): everything on one page, with limits and how it works
+- [Use from AI](https://raw.githubusercontent.com/svviitzerland/fire/main/docs/ai.md): setup for AI apps
+- [nginr](https://svviitzerland.github.io/nginr/llms.txt): the web server that gives functions their domains

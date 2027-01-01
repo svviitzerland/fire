@@ -1,6 +1,8 @@
 <div align="center">
 
-# 🔥 fire
+<img src="site/logo.svg" alt="" width="96" height="96">
+
+# fire
 
 **Shut up and boot.**
 
@@ -120,6 +122,18 @@ fire rm web
 fire fork web test-1 test-2
 ```
 
+## Use it from AI
+
+Give your AI machines of its own, to run and break things in.
+
+```sh
+claude mcp add fire -- fire mcp --dir "$PWD"     # Claude Code
+codex mcp add fire -- fire mcp --dir "$PWD"      # Codex
+```
+
+[Claude Desktop, Cursor and others](docs/ai.md) work too. The AI can copy files only from and to the `--dir`
+folder. For an AI that should only know the commands, there is [llms.txt](https://svviitzerland.github.io/fire/llms.txt).
+
 ## Commands
 
 | | |
@@ -138,20 +152,6 @@ fire fork web test-1 test-2
 
 `run` takes `-d`, `--name`, `-p HOST:GUEST`, `-e KEY=VALUE`, `--copy SRC[:DEST]`, `-w DIR`, `--cpus` (2),
 `-m` MiB (512) and `--disk` GiB (10). They go before the image.
-
-## Use it from AI
-
-```sh
-claude mcp add fire -- fire mcp --dir "$PWD"
-```
-
-Other apps, such as Claude Desktop:
-
-```json
-{ "mcpServers": { "fire": { "command": "/Users/YOU/.local/bin/fire", "args": ["mcp", "--dir", "/Users/YOU/project"] } } }
-```
-
-The AI can copy files only from and to the `--dir` folder.
 
 ## How it works
 
