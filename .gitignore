@@ -1,0 +1,20 @@
+# Builds
+/target/
+/dist/
+
+# Test output
+*.log
+nohup.out
+
+# Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Editors and systems
+.DS_Store
+.idea/
+.vscode/
+*.swp

@@ -1,0 +1,9 @@
+[package]
+name = "fire-init"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+[target.'cfg(target_os = "linux")'.dependencies]
+fire-proto = { path = "../proto" }
+libc.workspace = true
+tar.workspace = true

@@ -1,0 +1,183 @@
+//! Talks to the agent in a VM.
+
+use super::{terminal, vm::Vm};
+use anyhow::{bail, ensure, Context, Result};
+use fire_proto::*;
+use std::io::{self, BufWriter, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+pub fn connect(vm: &Vm) -> Result<UnixStream> {
+    let mut stream = UnixStream::connect(vm.jail().join("v.sock"))?;
+    stream.write_all(format!("CONNECT {PORT}\n").as_bytes())?;
+    let mut line = Vec::new();
+    while line.last() != Some(&b'\n') {
+        let mut byte = [0];
+        stream.read_exact(&mut byte)?;
+        line.push(byte[0]);
+        ensure!(line.len() < 64, "unexpected answer from Firecracker");
+    }
+    ensure!(line.starts_with(b"OK "), "the VM doesn't answer");
+    Ok(stream)
+}
+
+fn request(vm: &Vm, action: Action) -> Result<UnixStream> {
+    let mut stream = connect(vm)?;
+    let unix_nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_nanos() as u64;
+    send_json(&mut stream, REQUEST, &Request { unix_nanos, action })?;
+    Ok(stream)
+}
+
+/// Passes output on until the exit code comes.
+fn finish(stream: &mut impl Read, mut out: impl Write, mut err: impl Write) -> Result<i32> {
+    loop {
+        let (kind, data) = receive(stream).context("lost the connection to the VM")?;
+        match kind {
+            STDOUT => {
+                out.write_all(&data)?;
+                out.flush()?;
+            }
+            STDERR => err.write_all(&data)?,
+            EXIT => return Ok(exit_code(&data)),
+            _ => {}
+        }
+    }
+}
+
+fn succeed(stream: &mut impl Read, out: impl Write) -> Result<()> {
+    let mut errors = Vec::new();
+    if finish(stream, out, &mut errors)? != 0 {
+        let text = String::from_utf8_lossy(&errors);
+        bail!("{}", text.trim().trim_start_matches("fire: "));
+    }
+    Ok(())
+}
+
+pub fn call(vm: &Vm, action: Action) -> Result<()> {
+    succeed(&mut request(vm, action)?, io::sink())
+}
+
+/// Writes a file in the VM.
+pub fn write(vm: &Vm, path: &str, data: &[u8]) -> Result<()> {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let stream = request(vm, Action::Untar { dest: path.into(), file: Some(name.into()) })?;
+    let mut builder = tar::Builder::new(BufWriter::new(&stream));
+    let mut header = tar::Header::new_gnu();
+    header.set_size(data.len() as u64);
+    header.set_mode(0o644);
+    builder.append_data(&mut header, name, data)?;
+    builder.into_inner()?.flush()?;
+    succeed(&mut &stream, io::sink())
+}
+
+/// Runs a command, with its output on stderr.
+pub fn run(vm: &Vm, exec: Exec) -> Result<i32> {
+    finish(&mut request(vm, Action::Exec(exec))?, io::stderr(), io::stderr())
+}
+
+pub fn tcp(vm: &Vm, port: u16) -> Result<UnixStream> {
+    let mut stream = request(vm, Action::Tcp { port })?;
+    stream.read_exact(&mut [0]).context("nothing listens on that port")?;
+    Ok(stream)
+}
+
+pub fn copy_in(vm: &Vm, from: &Path, to: &str) -> Result<()> {
+    let real = std::fs::canonicalize(from).with_context(|| from.display().to_string())?;
+    let name = real.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let file = (!real.is_dir()).then(|| name.clone());
+    let stream = request(vm, Action::Untar { dest: to.into(), file })?;
+    let mut builder = tar::Builder::new(BufWriter::with_capacity(256 << 10, &stream));
+    builder.follow_symlinks(false);
+    let sent = if real.is_dir() { builder.append_dir_all(".", &real) } else { builder.append_path_with_name(&real, name) };
+    if let Err(error) = &sent {
+        // Our own error, such as an unreadable file: the guest still waits for the rest.
+        if error.kind() != io::ErrorKind::BrokenPipe && error.kind() != io::ErrorKind::ConnectionReset {
+            sent?;
+        }
+    }
+    let _ = builder.into_inner().and_then(|mut out| out.flush());
+    succeed(&mut &stream, io::sink())
+}
+
+pub fn copy_out(vm: &Vm, path: &str, out: impl Write) -> Result<()> {
+    succeed(&mut request(vm, Action::Tar { path: path.into() })?, out)
+}
+
+static SAVED: Mutex<Option<libc::termios>> = Mutex::new(None);
+
+/// Gives the terminal back to the shell.
+pub fn restore_terminal() {
+    if let Some(mode) = SAVED.lock().unwrap().take() {
+        unsafe { libc::tcsetattr(0, libc::TCSADRAIN, &mode) };
+    }
+}
+
+fn raw_terminal() {
+    unsafe {
+        let mut mode: libc::termios = std::mem::zeroed();
+        if libc::tcgetattr(0, &mut mode) == 0 {
+            *SAVED.lock().unwrap() = Some(mode);
+            libc::cfmakeraw(&mut mode);
+            libc::tcsetattr(0, libc::TCSADRAIN, &mode);
+        }
+    }
+}
+
+fn window() -> (u16, u16) {
+    unsafe {
+        let mut size: libc::winsize = std::mem::zeroed();
+        libc::ioctl(0, libc::TIOCGWINSZ as _, &mut size);
+        if size.ws_row == 0 { (24, 80) } else { (size.ws_row, size.ws_col) }
+    }
+}
+
+/// Runs a command with this process's input and output.
+pub fn attach(vm: &Vm, mut exec: Exec) -> Result<i32> {
+    let interactive = terminal();
+    if interactive {
+        exec.tty = Some(window());
+        exec.env.push(format!("TERM={}", std::env::var("TERM").unwrap_or_else(|_| "xterm".into())));
+    }
+    let (watched, epoch) = (vm.clone(), vm.epoch());
+    let mut stream = request(vm, Action::Exec(exec))?;
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_millis(300));
+        if watched.epoch() != epoch && watched.is_running() {
+            restore_terminal();
+            eprintln!("fire: {} was forked, which ends the commands that are attached to it", watched.name);
+            std::process::exit(1);
+        }
+    });
+    let writer = Arc::new(Mutex::new(stream.try_clone()?));
+    if interactive {
+        raw_terminal();
+        let writer = writer.clone();
+        std::thread::spawn(move || {
+            let mut last = window();
+            loop {
+                std::thread::sleep(Duration::from_millis(200));
+                let now = window();
+                if now != last {
+                    let data = [now.0.to_be_bytes(), now.1.to_be_bytes()].concat();
+                    let _ = send(&mut *writer.lock().unwrap(), RESIZE, &data);
+                    last = now;
+                }
+            }
+        });
+    }
+    std::thread::spawn(move || {
+        let mut buffer = vec![0; 64 << 10];
+        loop {
+            let size = io::stdin().read(&mut buffer).unwrap_or(0);
+            let kind = if size == 0 { STDIN_EOF } else { STDIN };
+            if send(&mut *writer.lock().unwrap(), kind, &buffer[..size]).is_err() || size == 0 {
+                return;
+            }
+        }
+    });
+    let result = finish(&mut stream, io::stdout(), io::stderr());
+    restore_terminal();
+    result
+}

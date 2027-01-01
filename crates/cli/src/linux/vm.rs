@@ -1,0 +1,596 @@
+//! Each VM has a directory. Root owns it, except `jail`, which is all that its Firecracker process
+//! can write to. Paths in the jail are relative, so a fork finds its own files under the same names.
+
+use super::{client, net, random, setup, tool, ROOT};
+use anyhow::{bail, ensure, Context, Result};
+use fire_proto::{Action, Exec};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::net::Ipv4Addr;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{chown, lchown, symlink, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Port {
+    pub address: Ipv4Addr,
+    pub host: u16,
+    pub guest: u16,
+}
+
+impl std::str::FromStr for Port {
+    type Err = anyhow::Error;
+    /// `8080`, `8080:80` or `0.0.0.0:8080:80`.
+    fn from_str(text: &str) -> Result<Port> {
+        let parts: Vec<&str> = text.split(':').collect();
+        let (address, host, guest) = match parts[..] {
+            [port] => ("127.0.0.1", port, port),
+            [host, guest] => ("127.0.0.1", host, guest),
+            [address, host, guest] => (address, host, guest),
+            _ => bail!("-p needs HOST:GUEST, not {text:?}"),
+        };
+        let port = |text: &str| {
+            text.parse().ok().filter(|port| *port != 0).with_context(|| format!("{text:?} is not a port"))
+        };
+        let address = address.parse().with_context(|| format!("{address:?} is not an IPv4 address"))?;
+        Ok(Port { address, host: port(host)?, guest: port(guest)? })
+    }
+}
+
+impl std::fmt::Display for Port {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{}:{}->{}", self.address, self.host, self.guest)
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Vm {
+    pub name: String,
+    /// Picks the addresses, the network namespace, and the user that Firecracker runs as.
+    index: u32,
+    pub image: String,
+    pub base: PathBuf,
+    pub cpus: u8,
+    pub memory: u32,
+    pub disk: u32,
+    pub ports: Vec<Port>,
+    /// Environment, directory and user of every command.
+    pub defaults: Exec,
+    /// The main command.
+    pub args: Vec<String>,
+    pub detached: bool,
+    /// The function that this is an instance of.
+    #[serde(default)]
+    pub function: Option<String>,
+}
+
+fn vms() -> PathBuf {
+    Path::new(ROOT).join("vms")
+}
+
+pub fn check_name(name: &str) -> Result<()> {
+    let valid = name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    ensure!(
+        valid && !name.starts_with('-') && (1..=40).contains(&name.len()),
+        "{name:?} can't be a name. Use up to 40 lowercase letters, digits and dashes"
+    );
+    Ok(())
+}
+
+/// Lets one fire at a time pick a name and an index.
+fn lock() -> Result<File> {
+    let file = File::create(Path::new(ROOT).join("lock"))?;
+    file.lock()?;
+    Ok(file)
+}
+
+/// Waits for a turn to boot. Too many boots at once take turns anyway, and with nested virtualization
+/// they slow each other down until none of them finishes.
+fn boot_turn() -> Result<File> {
+    let turns = std::thread::available_parallelism().map_or(1, |cpus| (cpus.get() / 2).max(1));
+    loop {
+        for turn in 0..turns {
+            let file = File::create(Path::new(ROOT).join(format!("boot-{turn}.lock")))?;
+            if file.try_lock().is_ok() {
+                return Ok(file);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+impl Vm {
+    pub fn dir(&self) -> PathBuf {
+        vms().join(&self.name)
+    }
+
+    pub fn jail(&self) -> PathBuf {
+        self.dir().join("jail")
+    }
+
+    fn uid(&self) -> u32 {
+        640_000 + self.index
+    }
+
+    pub fn load(name: &str) -> Result<Vm> {
+        check_name(name)?;
+        let data = fs::read(vms().join(name).join("vm.json")).with_context(|| format!("there is no VM named {name}"))?;
+        Ok(serde_json::from_slice(&data)?)
+    }
+
+    pub fn running(name: &str) -> Result<Vm> {
+        let vm = Vm::load(name)?;
+        ensure!(vm.is_running(), "{name} is stopped. Start it with: fire start {name}");
+        Ok(vm)
+    }
+
+    pub fn all() -> Result<Vec<Vm>> {
+        let names = fs::read_dir(vms())?.flatten().map(|entry| entry.file_name().to_string_lossy().into_owned());
+        let mut all: Vec<Vm> = names.filter_map(|name| Vm::load(&name).ok()).collect();
+        all.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(all)
+    }
+
+    pub fn create(name: Option<String>, fill: impl FnOnce(&mut Vm)) -> Result<Vm> {
+        let _lock = lock()?;
+        let name = match name {
+            Some(name) => name,
+            None => format!("vm-{}", random(3)?),
+        };
+        check_name(&name)?;
+        ensure!(!vms().join(&name).join("vm.json").exists(), "there already is a VM named {name}");
+        let used: Vec<u32> = Vm::all()?.iter().map(|vm| vm.index).collect();
+        let index = (1..=net::MAX_VMS).find(|index| !used.contains(index)).context("there are too many VMs")?;
+        let mut vm = Vm {
+            name,
+            index,
+            image: String::new(),
+            base: PathBuf::new(),
+            cpus: 1,
+            memory: 512,
+            disk: 1,
+            ports: vec![],
+            defaults: Exec::default(),
+            args: vec![],
+            detached: false,
+            function: None,
+        };
+        fill(&mut vm);
+        // What an interrupted fire may have left.
+        let _ = fs::remove_dir_all(vm.dir());
+        fs::create_dir(vm.dir())?;
+        fs::set_permissions(vm.dir(), fs::Permissions::from_mode(0o711))?;
+        fs::create_dir(vm.jail())?;
+        fs::set_permissions(vm.jail(), fs::Permissions::from_mode(0o700))?;
+        symlink(&vm.base, vm.jail().join("image.ext4"))?;
+        chown(vm.jail(), Some(vm.uid()), Some(vm.uid()))?;
+        // It can hold secrets from -e.
+        let path = vm.dir().join("vm.json");
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
+        file.write_all(&serde_json::to_vec_pretty(&vm)?)?;
+        Ok(vm)
+    }
+
+    /// The process, if it is still the one we started and not another with the same number.
+    fn pid(&self) -> Option<i32> {
+        let pid: i32 = fs::read_to_string(self.dir().join("pid")).ok()?.parse().ok()?;
+        (fs::read_link(format!("/proc/{pid}/cwd")).ok()? == self.jail()).then_some(pid)
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.pid().is_some()
+    }
+
+    /// Changes each time the VM is saved for a fork. That resets its vsock connections, but only the
+    /// guest hears of it, so the host's side would wait for ever.
+    pub fn epoch(&self) -> Option<std::time::SystemTime> {
+        fs::metadata(self.dir().join("epoch")).and_then(|file| file.modified()).ok()
+    }
+
+    /// All VMs of a function share one log, which outlives them.
+    pub fn log(&self) -> PathBuf {
+        match &self.function {
+            Some(name) => super::functions::log_path(name),
+            None => self.dir().join("console.log"),
+        }
+    }
+
+    /// The main command with its environment.
+    pub fn main(&self) -> Exec {
+        Exec { args: self.args.clone(), ..self.defaults.clone() }
+    }
+
+    /// A guest can print for ever. The file is opened for appending, so it can be cut while in use.
+    pub fn limit_log(&self) {
+        const LIMIT: u64 = 50 << 20;
+        let path = self.log();
+        if fs::metadata(&path).is_ok_and(|file| file.len() > LIMIT) {
+            let _ = File::options().write(true).open(path).and_then(|file| file.set_len(0));
+        }
+    }
+
+    fn own(&self, path: &Path) -> Result<()> {
+        Ok(lchown(path, Some(self.uid()), Some(self.uid()))?)
+    }
+
+    pub fn boot(&self) -> Result<()> {
+        let disk = self.jail().join("disk.ext4");
+        if !disk.exists() {
+            let path = disk.to_str().unwrap();
+            let options = "lazy_itable_init=1,lazy_journal_init=1,nodiscard";
+            tool("mkfs.ext4", &["-q", "-F", "-m", "0", "-E", options, path, &format!("{}G", self.disk)])?;
+            self.own(&disk)?;
+        }
+        let pci = if cfg!(target_arch = "x86_64") { " pci=off" } else { "" };
+        let drive = |name: &str, read_only: bool| {
+            json!({
+                "drive_id": name,
+                "path_on_host": format!("{name}.ext4"),
+                "is_root_device": false,
+                "is_read_only": read_only,
+                "cache_type": if read_only { "Unsafe" } else { "Writeback" },
+            })
+        };
+        let config = json!({
+            "boot-source": {
+                "kernel_image_path": setup::kernel(),
+                "initrd_path": setup::initrd(),
+                "boot_args": format!("console=ttyS0 quiet loglevel=1 reboot=k panic=1 rdinit=/init {}{pci}", net::BOOT_ARG),
+            },
+            "drives": [drive("image", true), drive("disk", false)],
+            "machine-config": { "vcpu_count": self.cpus, "mem_size_mib": self.memory },
+            "network-interfaces": [{ "iface_id": "eth0", "guest_mac": net::MAC, "host_dev_name": "tap0" }],
+            "vsock": { "guest_cid": 3, "uds_path": "v.sock" },
+            "entropy": {},
+        });
+        fs::write(self.dir().join("config.json"), serde_json::to_vec(&config)?)?;
+        let _turn = boot_turn()?;
+        self.launch(&["--config-file", "../config.json"])?;
+        self.ready()
+    }
+
+    /// Starts from the snapshot in the jail.
+    fn wake(&self) -> Result<()> {
+        self.own(&self.jail().join("disk.ext4"))?;
+        self.launch(&[])?;
+        self.api("PUT", "/snapshot/load", json!({
+            "snapshot_path": "state",
+            "mem_backend": { "backend_type": "File", "backend_path": "memory" },
+            "resume_vm": true,
+        }))?;
+        self.ready()
+    }
+
+    /// Starts Firecracker as a user of its own, in the VM's network namespace.
+    fn launch(&self, args: &[&str]) -> Result<()> {
+        net::up(self.index, self.uid())?;
+        let jail = self.jail();
+        for name in ["api.sock", "v.sock"] {
+            let _ = fs::remove_file(jail.join(name));
+        }
+        let console = File::options().append(true).create(true).mode(0o600).open(self.log())?;
+        let namespace = File::open(Path::new("/run/netns").join(net::namespace(self.index)))?;
+        let kvm = fs::metadata("/dev/kvm").context("this machine has no /dev/kvm")?.gid();
+        let uid = self.uid();
+        let mut command = Command::new(setup::firecracker());
+        command.args(["--api-sock", "api.sock", "--level", "Error"]).args(args).current_dir(&jail).env_clear();
+        command.stdin(Stdio::null()).stdout(console.try_clone()?).stderr(console);
+        unsafe {
+            command.pre_exec(move || {
+                let check = |result| if result < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) };
+                libc::setsid();
+                check(libc::setns(namespace.as_raw_fd(), libc::CLONE_NEWNET))?;
+                check(libc::setgroups(1, &kvm))?;
+                check(libc::setgid(uid))?;
+                check(libc::setuid(uid))
+            });
+        }
+        let child = command.spawn().context("could not start Firecracker")?;
+        fs::write(self.dir().join("pid"), child.id().to_string())?;
+        net::publish(self)
+    }
+
+    /// Waits for the agent, and tells it who it is.
+    fn ready(&self) -> Result<()> {
+        let start = Instant::now();
+        while client::connect(self).is_err() {
+            // It takes a second, but far longer next to VMs that keep every CPU busy.
+            if !self.is_running() || start.elapsed() > Duration::from_secs(120) {
+                let log = fs::read_to_string(self.log()).unwrap_or_default();
+                let lines: Vec<&str> = log.lines().collect();
+                bail!("the VM did not start:\n{}", lines[lines.len().saturating_sub(15)..].join("\n"));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        client::call(self, Action::Setup { hostname: self.name.clone(), dns: net::dns() })
+    }
+
+    pub fn stop(&self) -> Result<()> {
+        if self.is_running() {
+            let _ = client::connect(self).map(|_| client::call(self, Action::Shutdown));
+            self.wait(Duration::from_secs(8));
+        }
+        self.kill();
+        Ok(())
+    }
+
+    fn wait(&self, limit: Duration) {
+        let start = Instant::now();
+        while self.is_running() && start.elapsed() < limit {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn kill(&self) {
+        if let Some(pid) = self.pid() {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            self.wait(Duration::from_secs(5));
+        }
+        let proxy = self.dir().join("proxy.pid");
+        if let Some(pid) = fs::read_to_string(&proxy).ok().and_then(|text| text.parse::<i32>().ok()) {
+            let line = fs::read_to_string(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            if line.contains(&format!("\0--proxy\0{}\0", self.name)) {
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+        }
+        let _ = fs::remove_file(proxy);
+        net::down(self.index);
+        for name in ["memory", "state"] {
+            let _ = fs::remove_file(self.jail().join(name));
+        }
+    }
+
+    /// The disk goes too, so there is no reason to stop it gently.
+    pub fn remove(&self) -> Result<()> {
+        self.kill();
+        Ok(fs::remove_dir_all(self.dir())?)
+    }
+
+    fn api(&self, method: &str, path: &str, body: Value) -> Result<()> {
+        let start = Instant::now();
+        let mut stream = loop {
+            match UnixStream::connect(self.jail().join("api.sock")) {
+                Ok(stream) => break stream,
+                Err(error) if start.elapsed() > Duration::from_secs(5) => return Err(error.into()),
+                Err(_) => std::thread::sleep(Duration::from_millis(2)),
+            }
+        };
+        let body = body.to_string();
+        let length = body.len();
+        write!(stream, "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {length}\r\n\r\n{body}")?;
+        let mut answer = Vec::new();
+        let mut buffer = [0; 4096];
+        loop {
+            let size = stream.read(&mut buffer)?;
+            answer.extend(&buffer[..size]);
+            let text = String::from_utf8_lossy(&answer);
+            if let Some((head, rest)) = text.split_once("\r\n\r\n") {
+                let length = head.lines().find_map(|line| line.to_lowercase().strip_prefix("content-length:")?.trim().parse().ok());
+                if rest.len() >= length.unwrap_or(0) {
+                    ensure!(head.starts_with("HTTP/1.1 2"), "Firecracker: {rest}");
+                    return Ok(());
+                }
+            }
+            ensure!(size > 0, "Firecracker closed the connection");
+        }
+    }
+}
+
+/// Saves the VM, and wakes up every clone from that one file. Their memory is shared until they
+/// write to it.
+pub fn fork(source: &Vm, names: Vec<String>) -> Result<Vec<String>> {
+    ensure!(
+        source.detached,
+        "{} runs in the foreground, and a fork would end its command. Start it with -d to fork it",
+        source.name
+    );
+    let names = if names.is_empty() { vec![free_name(&source.name)?] } else { names };
+    for name in &names {
+        check_name(name)?;
+    }
+    let mut clones = Vec::new();
+    for name in names {
+        let vm = Vm::create(Some(name), |vm| {
+            *vm = Vm { name: vm.name.clone(), index: vm.index, ports: vec![], ..source.clone() };
+        })?;
+        clones.push(Temporary::owned(vm));
+    }
+
+    let targets: Vec<PathBuf> = clones.iter().map(|clone| clone.vm.jail()).collect();
+    save(source, &targets)?;
+    for clone in &clones {
+        clone.vm.wake()?;
+    }
+    Ok(clones.into_iter().map(|clone| clone.keep()).collect())
+}
+
+/// Saves a running VM's memory, state and disk in directories, which share the first two.
+pub fn save(source: &Vm, targets: &[PathBuf]) -> Result<()> {
+    source.api("PATCH", "/vm", json!({ "state": "Paused" }))?;
+    let saved = write_snapshot(source, targets)
+        .and(fs::write(source.dir().join("epoch"), "").map_err(Into::into));
+    source.api("PATCH", "/vm", json!({ "state": "Resumed" }))?;
+    saved
+}
+
+/// Creates a VM from files that `save` wrote.
+pub fn wake_from(saved: &Path, name: String, template: &Vm, function: &str) -> Result<Vm> {
+    let vm = Vm::create(Some(name), |vm| {
+        *vm = Vm { name: vm.name.clone(), index: vm.index, function: Some(function.into()), ..template.clone() };
+    })?;
+    let guard = Temporary::owned(vm.clone());
+    for name in ["memory", "state"] {
+        fs::hard_link(saved.join(name), vm.jail().join(name))?;
+    }
+    copy_disk(&saved.join("disk.ext4"), &vm.jail().join("disk.ext4")).context("could not copy the disk")?;
+    vm.wake()?;
+    guard.keep();
+    Ok(vm)
+}
+
+fn write_snapshot(source: &Vm, targets: &[PathBuf]) -> Result<()> {
+    let jail = source.jail();
+    for name in ["memory", "state"] {
+        // A fork still uses the file it came from. This frees only the name.
+        let _ = fs::remove_file(jail.join(name));
+    }
+    source.api("PUT", "/snapshot/create", json!({
+        "snapshot_type": "Full", "snapshot_path": "state", "mem_file_path": "memory",
+    }))?;
+    for name in ["memory", "state"] {
+        // Opened without following links, since the source's Firecracker owns the directory.
+        let file = File::options().read(true).custom_flags(libc::O_NOFOLLOW).open(jail.join(name))?;
+        std::os::unix::fs::fchown(&file, Some(0), Some(0))?;
+        file.set_permissions(fs::Permissions::from_mode(0o444))?;
+        for target in targets {
+            fs::hard_link(jail.join(name), target.join(name))?;
+        }
+        fs::remove_file(jail.join(name))?;
+    }
+    for target in targets {
+        copy_disk(&jail.join("disk.ext4"), &target.join("disk.ext4")).context("could not copy the disk")?;
+    }
+    Ok(())
+}
+
+/// Copies only the parts of a disk that hold data, or nothing at all if the file system can share them.
+fn copy_disk(from: &Path, to: &Path) -> Result<()> {
+    let from = File::options().read(true).custom_flags(libc::O_NOFOLLOW).open(from)?;
+    let to = File::options().write(true).create_new(true).mode(0o600).open(to)?;
+    let (source, target) = (from.as_raw_fd(), to.as_raw_fd());
+    if unsafe { libc::ioctl(target, libc::FICLONE as _, source) } == 0 {
+        return Ok(());
+    }
+    let size = from.metadata()?.len() as i64;
+    to.set_len(size as u64)?;
+    let mut end = 0;
+    loop {
+        // Fails when no data is left.
+        let mut start = unsafe { libc::lseek(source, end, libc::SEEK_DATA) };
+        if start < 0 {
+            return Ok(());
+        }
+        end = unsafe { libc::lseek(source, start, libc::SEEK_HOLE) };
+        ensure!(end > start, "the disk changed");
+        let mut target_start = start;
+        while start < end {
+            let copied = unsafe {
+                libc::copy_file_range(source, &mut start, target, &mut target_start, (end - start) as usize, 0)
+            };
+            ensure!(copied > 0, std::io::Error::last_os_error());
+        }
+    }
+}
+
+/// Gives back the disk space of memory that the guest never used.
+pub fn punch_holes(path: &Path) -> Result<()> {
+    const BLOCK: usize = 64 << 10;
+    let mut file = File::options().read(true).write(true).open(path)?;
+    let mut buffer = vec![0; BLOCK];
+    let mut offset = 0;
+    while file.read_exact(&mut buffer).is_ok() {
+        if buffer.iter().all(|byte| *byte == 0) {
+            let mode = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
+            // Only saves space, so it may fail.
+            unsafe { libc::fallocate(file.as_raw_fd(), mode, offset, BLOCK as i64) };
+        }
+        offset += BLOCK as i64;
+    }
+    Ok(())
+}
+
+fn free_name(name: &str) -> Result<String> {
+    let free = |name: &String| !vms().join(name).exists();
+    (1..).map(|number| format!("{name}-{number}")).find(free).context("no free name")
+}
+
+/// Cleans up and ends if this process is told to, or if nobody can see its output any more, which is
+/// all that is left of a closed SSH connection.
+pub fn watch(clean_up: impl FnOnce() + Send + 'static) {
+    unsafe {
+        let mut signals: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut signals);
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            libc::sigaddset(&mut signals, signal);
+        }
+        libc::pthread_sigmask(libc::SIG_BLOCK, &signals, std::ptr::null_mut());
+        std::thread::spawn(move || {
+            let signal = loop {
+                let second = libc::timespec { tv_sec: 1, tv_nsec: 0 };
+                let signal = libc::sigtimedwait(&signals, std::ptr::null_mut(), &second);
+                let mut out = libc::pollfd { fd: 1, events: 0, revents: 0 };
+                libc::poll(&mut out, 1, 0);
+                if signal > 0 || out.revents & (libc::POLLERR | libc::POLLHUP) != 0 {
+                    break signal.max(1);
+                }
+            };
+            client::restore_terminal();
+            clean_up();
+            std::process::exit(128 + signal);
+        });
+    }
+}
+
+/// Deletes the VM when it goes out of scope, unless it is kept.
+pub struct Temporary {
+    pub vm: Vm,
+    kept: bool,
+}
+
+impl Temporary {
+    fn owned(vm: Vm) -> Temporary {
+        Temporary { vm, kept: false }
+    }
+
+    /// Also deletes the VM if this process has to end early.
+    pub fn new(vm: &Vm) -> Temporary {
+        let doomed = vm.clone();
+        watch(move || {
+            let _ = doomed.remove();
+        });
+        Temporary::owned(vm.clone())
+    }
+
+    pub fn keep(mut self) -> String {
+        self.kept = true;
+        self.vm.name.clone()
+    }
+}
+
+impl Drop for Temporary {
+    fn drop(&mut self) {
+        if !self.kept {
+            let _ = self.vm.remove();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ports() {
+        let port = |text: &str| text.parse::<Port>().map(|port| port.to_string());
+        assert_eq!(port("80").unwrap(), "127.0.0.1:80->80");
+        assert_eq!(port("8080:80").unwrap(), "127.0.0.1:8080->80");
+        assert_eq!(port("0.0.0.0:1:2").unwrap(), "0.0.0.0:1->2");
+        for bad in ["", "0", "a:1", "1:70000", "1:2:3:4"] {
+            assert!(port(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn names() {
+        assert!(check_name("web-1").is_ok());
+        for bad in ["", "..", "a/b", "-x", "Web", "a b"] {
+            assert!(check_name(bad).is_err(), "{bad}");
+        }
+    }
+}

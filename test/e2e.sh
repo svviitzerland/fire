@@ -1,0 +1,235 @@
+#!/bin/bash
+# Runs real VMs. The groups don't depend on each other and run at the same time.
+#   test/e2e.sh [group...]
+set -u
+cd "$(dirname "$0")/.."
+fire=${FIRE:-$PWD/dist/fire}
+work=$(mktemp -d "$PWD/target/e2e.XXXXXX")
+id=t$$
+export fire work id
+
+check() { # <what> <expected> <actual>
+  if [[ "$3" == "$2" ]]; then echo "ok    $1"; else echo "FAIL  $1: expected [$2], got [$3]"; fi
+}
+has() { # <what> <part> <text>
+  if [[ "$3" == *"$2"* ]]; then echo "ok    $1"; else echo "FAIL  $1: no [$2] in [$3]"; fi
+}
+f() { "$fire" "$@" </dev/null 2>&1; }
+
+basics() {
+  check "output" "hi" "$(f run alpine echo hi)"
+  f run alpine sh -c 'exit 7'; check "exit code" 7 $?
+  check "stdin" "3" "$(printf 'a\nb\nc\n' | "$fire" run alpine wc -l)"
+  check "stderr is separate" "" "$("$fire" run alpine sh -c 'echo x >&2' </dev/null 2>/dev/null)"
+  has "missing command" "nope" "$(f run alpine nope)"
+  has "missing image" "doesn't exist" "$(f run alpine:no-such-tag true)"
+  check "env and quotes" "a 'b' \$c" "$(f run -e "X=a 'b' \$c" alpine sh -c 'echo "$X"')"
+  check "5 MB of output" "5000000" "$("$fire" run alpine head -c 5000000 /dev/zero </dev/null | wc -c | tr -d ' ')"
+  check "clock" "0" "$(( ($(date +%s) - $(f run alpine date +%s)) / 5 ))"
+  has "4 CPUs and 1 GB" "4 9" "$(f run --cpus 4 -m 1024 alpine sh -c 'echo $(nproc) $(free -m | awk "/Mem/{print \$2}")')"
+}
+images() {
+  has "python, with a copied directory" "42 /app" "$(mkdir "$work/py"; echo 'import os; print(6*7, os.getcwd())' >"$work/py/a.py"; f run --copy "$work/py" python:3.13-slim python a.py)"
+  has "debian apt metadata" "Debian" "$(f run debian:stable-slim sh -c '. /etc/os-release; echo $NAME')"
+  check "user of the image" "11211" "$(f run memcached:alpine id -u | tail -1)"
+  check "setuid bits survive" "-rwsr-xr-x" "$(f run debian:stable-slim sh -c 'stat -c %A /usr/bin/passwd')"
+}
+network() {
+  has "DNS and HTTPS" "Example Domain" "$(f run alpine wget -qO- https://example.com)"
+  f run -d --name $id-web -p 18431:80 nginrhq/nginr >/dev/null
+  f run -d --name $id-other alpine sleep 1000 >/dev/null
+  sleep 2
+  has "published port" "nginr is running" "$(curl -s -m 5 http://127.0.0.1:18431)"
+  has "port in use" "18431" "$(f run -p 18431:80 alpine true)"
+  has "logs" "listening on" "$(f logs $id-web)"
+  check "no way to another VM" "refused" "$(f exec $id-other sh -c 'for i in $(seq 1 20); do nc -w 1 10.77.0.$((i*4+2)) 80 </dev/null && echo open; done; echo refused')"
+  check "40 requests at once" "40" "$(seq 40 | xargs -P 40 -I{} curl -s -m 10 -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18431 | grep -c 200)"
+  f rm $id-web $id-other >/dev/null
+}
+files() {
+  f run -d --name $id-f alpine sleep 1000 >/dev/null
+  mkdir -p "$work/in/sub"; head -c 20000000 /dev/urandom >"$work/in/sub/big"; echo x >"$work/in/it's a file"
+  f cp "$work/in" $id-f:/data; f cp $id-f:/data "$work/out"
+  check "directory there and back" "" "$(diff -r "$work/in" "$work/out" 2>&1)"
+  f cp "$work/in/it's a file" $id-f:/etc/; has "file into a directory" "x" "$(f exec $id-f cat "/etc/it's a file")"
+  f cp $id-f:/etc/hostname "$work/name"; check "file out" "$id-f" "$(cat "$work/name")"
+  has "missing file" "/nope" "$(f cp $id-f:/nope "$work/nope")"
+  f exec $id-f sh -c 'echo kept >/root/note'
+  f stop $id-f >/dev/null; has "stopped" "stopped" "$(f ps | grep $id-f)"
+  has "exec in a stopped VM" "fire start" "$(f exec $id-f true)"
+  f start $id-f >/dev/null; check "disk survives a stop" "kept" "$(f exec $id-f cat /root/note)"
+  f rm $id-f >/dev/null; has "removed" "no VM" "$(f exec $id-f true)"
+}
+forks() {
+  f run -d --name $id-s alpine sh -c 'i=0; while :; do i=$((i+1)); echo $i >/dev/shm/count; sleep 0.1; done' >/dev/null
+  f exec $id-s sh -c 'head -c 30000000 /dev/urandom >/root/big; echo base >/root/disk; echo base >/dev/shm/memory'
+  sleep 2; before=$(f exec $id-s cat /dev/shm/count)
+  start=$SECONDS; f fork $id-s $id-a $id-b >/dev/null; check "two forks take under 8 s, even next to the other groups" 1 "$((SECONDS - start < 8))"
+  for vm in a b; do
+    check "fork $vm has memory and disk" "base base" "$(f exec $id-$vm sh -c 'echo $(cat /dev/shm/memory /root/disk)')"
+    after=$(f exec $id-$vm cat /dev/shm/count); (( after > before )); check "fork $vm went on counting ($before, $after)" 0 $?
+  done
+  f exec $id-a sh -c 'echo changed >/root/disk; echo changed >/dev/shm/memory; sync'
+  check "forks don't share changes" "base base" "$(f exec $id-b sh -c 'echo $(cat /dev/shm/memory /root/disk)')"
+  check "source is unchanged" "base base" "$(f exec $id-s sh -c 'echo $(cat /dev/shm/memory /root/disk)')"
+  f exec $id-a sleep 60 >"$work/session" & session=$!; sleep 1
+  f fork $id-a $id-c >/dev/null
+  wait $session; has "a fork ends open sessions, and says so" "was forked" "$(cat "$work/session")"
+  check "its disk is complete" "$(f exec $id-s md5sum /root/big)" "$(f exec $id-c md5sum /root/big)"
+  check "fork of a fork" "changed changed" "$(f exec $id-c sh -c 'echo $(cat /dev/shm/memory /root/disk)')"
+  check "its name" "$id-c" "$(f exec $id-c hostname)"
+  has "its network" "Example Domain" "$(f exec $id-c wget -qO- http://example.com)"
+  check "random numbers differ" "2" "$(for vm in a b; do f exec $id-$vm head -c 16 /dev/urandom | od -An -tx1; done | grep . | sort -u | wc -l | tr -d ' ')"
+  f stop $id-c >/dev/null; f start $id-c >/dev/null
+  check "a fork starts again" "changed" "$(f exec $id-c cat /root/disk)"
+  f rm $id-s $id-a $id-b $id-c >/dev/null
+}
+systems() {
+  for system in ubuntu debian fedora amazonlinux kalilinux/kali-rolling; do
+    has "$system" "NAME=" "$(f run $system grep ^NAME= /etc/os-release)"
+  done
+  has "pull" "busybox is ready" "$(f pull busybox)"
+  has "images lists it" "busybox" "$(f images | grep MB)"
+  f run -d --name $id-busy busybox sleep 1000 >/dev/null
+  has "an image in use stays" "uses busybox" "$(f rmi busybox)"
+  f rm $id-busy >/dev/null; f rmi busybox >/dev/null
+  check "rmi" "" "$(f images | grep busybox)"
+  has "rmi of a missing image" "isn't downloaded" "$(f rmi busybox)"
+}
+functions() {
+  mkdir "$work/fn"; cat >"$work/fn/app.py" <<'PY'
+import http.server, os, time, socket
+count = 0
+class App(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        global count; count += 1
+        if "slow" in self.path: time.sleep(1)
+        if "hang" in self.path: time.sleep(99)
+        if "die" in self.path: os._exit(1)
+        self.reply(f"{os.environ['V']} {socket.gethostname()} {count} {self.path} {self.headers['X-Forwarded-For']}".encode())
+    def do_POST(self):
+        self.reply(self.rfile.read(int(self.headers["Content-Length"])))
+    def reply(self, body):
+        self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+http.server.ThreadingHTTPServer(("", 8000), App).serve_forever()
+PY
+  deploy() { f deploy --name $id-fn --max 4 --idle 4 --timeout 5 -m 256 -e V=$1 "$work/fn"; }
+  has "deploy" "http://$id-fn.localhost" "$(deploy one)"
+  f serve -l 127.0.0.1:18600 >/dev/null; url=http://127.0.0.1:18600/$id-fn; sleep 1
+  has "first request" "one $id-fn-" "$(curl -s -m 20 -w ' %{time_total}s' $url/hello)"
+  has "the VM is used again" " 2 /again " "$(curl -s $url/again)"
+  has "by host name" " /x?y=1 " "$(curl -s -H "Host: $id-fn.example.com" "http://127.0.0.1:18600/x?y=1")"
+  head -c 5000000 /dev/urandom >"$work/body"
+  check "5 MB there and back" "$(md5 -q "$work/body" 2>/dev/null || md5sum <"$work/body")" "$(curl -s --data-binary @"$work/body" $url | (md5 -q 2>/dev/null || md5sum))"
+  check "unknown function" "404" "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18600/nope)"
+  seq 12 | xargs -P 12 -I{} curl -s -m 30 -w '\n' $url/slow >"$work/slow"
+  check "12 slow requests at once all work" 12 "$(grep -c '^one' "$work/slow")"
+  vms=$(awk '{print $2}' "$work/slow" | sort -u | wc -l); check "they use several VMs, and no more than 4 ($vms)" 1 "$((vms > 1 && vms <= 4))"
+  check "a request that hangs" "504" "$(curl -s -o /dev/null -m 20 -w '%{http_code}' $url/hang)"
+  check "an app that dies" "504" "$(curl -s -o /dev/null -m 20 -w '%{http_code}' $url/die)"
+  has "works again afterwards" "one " "$(curl -s -m 20 $url)"
+  (for i in $(seq 25); do curl -s -m 20 -o /dev/null -w '%{http_code}\n' $url; sleep 0.1; done >"$work/codes") & loop=$!
+  has "deploy again" "http://" "$(deploy two)"; wait $loop
+  check "no request failed meanwhile" "25" "$(grep -c 200 "$work/codes")"
+  has "the new version answers" "two " "$(curl -s -m 20 $url)"
+  nginr() { if [[ $(uname) == Darwin ]]; then limactl shell --workdir / fire "$@"; else "$@"; fi; }
+  has "a domain" "https://$id.test" "$(f deploy --name $id-fn --max 4 --idle 4 -m 256 -e V=three --domain $id.test "$work/fn")"
+  https() { nginr curl -sk -m 20 --resolve "$id.test:443:127.0.0.1" -H 'X-Forwarded-For: 6.6.6.6' "$@" "https://$id.test/$id-x"; }
+  has "HTTPS leads to the function, with the address of the visitor" "three $id-fn-" "$(https)"
+  has "and nobody can fake that" "/$id-x 127.0.0.1" "$(https)"
+  has "HTTP leads to HTTPS" "https://$id.test" "$(nginr curl -s -o /dev/null -w '%{redirect_url}' --resolve "$id.test:80:127.0.0.1" "http://$id.test/")"
+  has "a domain has one function" "belongs to" "$(f deploy --name $id-two --domain $id.test "$work/fn")"
+  has "deploying again keeps the domain" "https://$id.test" "$(deploy four)"
+  f serve -l 127.0.0.1:18601 >/dev/null; has "the domain follows the gateway" "four " "$(https)"
+  f serve -l 127.0.0.1:18600 >/dev/null
+  sleep 8; has "scales to zero" "0/4" "$(f functions | grep $id-fn)"
+  cat >"$work/echo.py" <<'PY'
+def handler(event):
+    if event["path"] == "/fail": raise ValueError("broken on purpose")
+    if event["path"] == "/lambda": return {"statusCode": 418, "headers": {"X-A": "b"}, "body": "tea"}
+    return {"method": event["method"], "q": event["query"], "body": event["body"]}
+PY
+  echo 'export const handler = async (event) => ["node", event.body]' >"$work/echo.mjs"
+  mkdir "$work/npm" "$work/site"; echo '<h1>static</h1>' >"$work/site/index.html"
+  echo '{"scripts":{"start":"node s.js"},"dependencies":{"ms":"2.1.3"}}' >"$work/npm/package.json"
+  echo 'require("http").createServer((q, r) => r.end(String(require("ms")("1h")))).listen(process.env.PORT)' >"$work/npm/s.js"
+  for kind in echo.py echo.mjs npm site; do f deploy --name $id-${kind/./-} "$work/$kind" >"$work/deploy-$kind" & done; wait $(jobs -p)
+  base=http://127.0.0.1:18600
+  check "python handler" '{"method": "POST", "q": {"a": "1"}, "body": "hi"}' "$(curl -s -m 20 -d hi "$base/$id-echo-py/?a=1")"
+  check "answer like on Lambda" "tea418" "$(curl -s -m 20 -w '%{http_code}' $base/$id-echo-py/lambda)"
+  check "a handler that fails" "500" "$(curl -s -m 20 -o /dev/null -w '%{http_code}' $base/$id-echo-py/fail)"
+  has "its error is in the logs" "broken on purpose" "$(f logs $id-echo-py)"
+  check "node handler" '["node","hi"]' "$(curl -s -m 20 -d hi $base/$id-echo-mjs)"
+  check "npm project" "3600000" "$(curl -s -m 20 $base/$id-npm)"
+  check "static site" "<h1>static</h1>" "$(curl -s -m 20 $base/$id-site)"
+  has "an app that can't start" "app ended" "$(f deploy --name $id-bad alpine false)"
+  ids="$id-echo-py $id-echo-mjs $id-npm $id-site"
+  f serve --stop; has "stopping deletes the VMs" "0/10" "$(f functions | grep $id-echo-py)"
+  f undeploy $ids >/dev/null
+  f undeploy $id-fn >/dev/null; check "undeploy" "" "$(f functions | grep $id-fn)"
+  check "the domain is gone too" "000" "$(https -o /dev/null -w '%{http_code}')"
+}
+cleanup() {
+  f run -d --name $id-short alpine sh -c 'echo done; exit 3' >/dev/null; sleep 3
+  has "the VM stops with its command" "stopped" "$(f ps | grep $id-short)"
+  has "its exit code is in the logs" "exited with code 3" "$(f logs $id-short)"
+  f rm $id-short >/dev/null
+  "$fire" run --name $id-int alpine sleep 1000 </dev/null >"$work/int" 2>&1 & pid=$!
+  sleep 4; has "a foreground VM runs" "running" "$(f ps | grep $id-int)"
+  kill -INT $pid 2>/dev/null; kill -TERM $pid; sleep 4
+  check "an interrupted VM is gone" "" "$(f ps | grep $id-int)"
+  check "a terminal" "/dev/pts/0" "$(script -q /dev/null "$fire" run alpine tty 2>/dev/null </dev/null | tr -cd 'a-z0-9/')"
+}
+mcp() {
+  mkdir -p "$work/mcp"; echo from-host >"$work/mcp/note"
+  python3 - <<'PY'
+import json, os, subprocess
+p = subprocess.Popen([os.environ["fire"], "mcp", "--dir", os.environ["work"] + "/mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+n = 0
+def ask(method, **params):
+    global n; n += 1
+    p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": n, "method": method, "params": params}) + "\n"); p.stdin.flush()
+    answer = json.loads(p.stdout.readline()); assert answer["id"] == n
+    return answer["result"]
+def tool(tool_name, **args):
+    r = ask("tools/call", name=tool_name, arguments=args)
+    return r["content"][0]["text"], r["isError"]
+def has(what, part, got, error=False):
+    print(f"ok    mcp: {what}" if part in got[0] and got[1] == error else f"FAIL  mcp: {what}: {got}")
+vm = os.environ["id"] + "-mcp"
+assert ask("initialize", protocolVersion="2025-06-18")["serverInfo"]["name"] == "fire"
+p.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
+assert len(ask("tools/list")["tools"]) == 13
+has("run", "49", tool("run", image="python:3.13-slim", command=["python", "-c", "print(7*7)"]))
+has("failure", "[exit code 4]", tool("run", image="alpine", command=["sh", "-c", "exit 4"]), True)
+has("background", vm, tool("run", image="alpine", command=["sleep", "1000"], background=True, name=vm))
+has("write_file", "(no output)", tool("write_file", name=vm, path="/a/b.txt", content="héllo\n"))
+has("exec", "héllo", tool("exec", name=vm, command="cat /a/b.txt"))
+has("copy", "", tool("copy", **{"from": "note", "to": vm + ":/note"}))
+has("copied", "from-host", tool("exec", name=vm, command="cat /note"))
+has("copy from outside", "outside", tool("copy", **{"from": "/etc/hosts", "to": vm + ":/x"}), True)
+has("timeout", "stopped after 2 seconds", tool("exec", name=vm, command="sleep 99", timeout=2), True)
+has("the command is stopped too", "0", tool("exec", name=vm, command="sleep 2; pgrep -fc '^sleep 99' || true"))
+has("list", vm, tool("list"))
+has("fork", vm + "-1", tool("fork", name=vm))
+open(os.environ["work"] + "/mcp/f.py", "w").write("handler = lambda event: 'hi'")
+has("deploy", ".localhost", tool("deploy", source="f.py", name=vm + "-f"))
+has("functions", vm + "-f", tool("functions")); has("undeploy", vm, tool("undeploy", name=vm + "-f"))
+has("remove", vm, tool("remove", name=vm)); tool("remove", name=vm + "-1")
+p.stdin.close(); p.wait(5)
+PY
+}
+
+groups=("$@"); [[ $# == 0 ]] && groups=(basics images network files forks systems functions cleanup mcp)
+# The first one may have to create the Linux VM and download the image.
+f run alpine true
+for group in "${groups[@]}"; do (start=$SECONDS; $group >"$work/$group.log" 2>&1; echo "      $group: $((SECONDS - start)) s" >>"$work/$group.log") & done
+wait
+# On its own, since it keeps the machine busy.
+check "12 VMs started at once" 12 "$(seq 12 | xargs -P 12 -I{} sh -c '"$fire" run alpine echo ok </dev/null 2>&1' | grep -c '^ok$')" >"$work/many.log"
+cat "$work"/*.log
+failed=$(cat "$work"/*.log | grep -c '^FAIL\|^Traceback')
+f ps | awk -v id="$id" '$1 ~ "^" id {print $1}' | xargs -n 9 "$fire" rm 2>/dev/null
+rm -rf "$work"
+echo "$failed failed"
+[[ $failed == 0 ]]

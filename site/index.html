@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>fire | Your own AWS Lambda, on your own server</title>
+<meta name="description" content="Put your code online with one command. It runs in a real virtual machine on your own server, and only while somebody needs it.">
+<meta name="theme-color" content="#14152b">
+<meta property="og:title" content="fire | Shut up and boot.">
+<meta property="og:description" content="Your own AWS Lambda, on your own server.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://svviitzerland.github.io/fire/">
+<meta property="og:image" content="https://svviitzerland.github.io/fire/og.png">
+<meta property="og:image:alt" content="A row of matches, some of them burning. Shut up and boot.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="./favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Dela+Gothic+One&amp;family=Martian+Mono:wght@400..700&amp;family=Schibsted+Grotesk:wght@400..800&amp;display=swap">
+<link rel="stylesheet" href="./style.css">
+<script src="./fire.js" defer></script>
+</head>
+<body>
+<main>
+<section class="night">
+  <header><a href="./" class="name">fire</a><a href="https://github.com/svviitzerland/fire">GitHub</a></header>
+  <h1>Shut up<br>and boot.</h1>
+  <div class="by">
+    <p>Your own AWS Lambda, on your own server.</p>
+    <p class="count" aria-live="polite">Nobody here, so nothing runs.</p>
+    <button type="button" class="strike">Send a visitor</button>
+  </div>
+  <canvas aria-hidden="true"></canvas>
+</section>
+
+<section class="cover">
+  <div class="in">
+    <h2>One match, one machine.</h2>
+    <p class="big">Somebody visits and a real virtual machine lights up. When nobody comes, it burns out, and your server has nothing to do.</p>
+
+    <div class="pick" role="group" aria-label="What do you want?">
+      <button type="button" aria-pressed="true">Put code online</button>
+      <button type="button" aria-pressed="false">Use my domain</button>
+      <button type="button" aria-pressed="false">Get a whole machine</button>
+      <button type="button" aria-pressed="false">Copy a running one</button>
+    </div>
+    <div class="box"><pre aria-live="polite"></pre><button type="button" class="again">Run it</button></div>
+
+    <div class="warn">
+      <h2>Keep away from strangers.</h2>
+      <p class="big">fire is new. Run your own code with it, on one server. Renting it out to people you don't know is not a good idea (yet).</p>
+    </div>
+
+    <h2>Light it.</h2>
+    <p class="big">Free, for Linux with KVM and for Macs with an M3 or newer. <a href="https://github.com/svviitzerland/fire#install">What you need</a></p>
+    <button type="button" class="copy"><code>git clone https://github.com/svviitzerland/fire &amp;&amp; cd fire &amp;&amp; ./build.sh install</code><b>Copy</b></button>
+    <footer><a href="https://github.com/svviitzerland/fire#readme">Guide</a><a href="https://svviitzerland.github.io/nginr/">Domains by nginr</a><a href="https://firecracker-microvm.github.io/">Machines by Firecracker</a></footer>
+  </div>
+</section>
+</main>
+</body>
+</html>
