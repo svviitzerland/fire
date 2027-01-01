@@ -14,6 +14,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
 tar.workspace = true
+toml = { version = "0.9", default-features = false, features = ["parse", "serde", "std"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 fire-proto = { path = "../proto" }
 flate2 = "1"

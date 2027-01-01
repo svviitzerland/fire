@@ -54,8 +54,14 @@ fn handle(mut conn: File) {
         Action::Exec(exec) => run(&conn, exec),
         Action::Setup { hostname, dns } => setup(&hostname, &dns).map(|_| 0),
         Action::Start(exec) => start(exec).map(|_| 0),
-        Action::Untar { dest, file } => untar(&conn, &dest, file).map(|_| 0),
+        Action::Untar { dest, file, owner } => untar(&conn, &dest, file, owner).map(|_| 0),
+        Action::List { pattern } => list(&conn, &pattern).map(|_| 0),
+        Action::Listening => listening(&conn).map(|_| 0),
         Action::Tar { path } => tar(&conn, &path).map(|_| 0),
+        Action::Sync => {
+            unsafe { libc::sync() };
+            Ok(0)
+        }
         Action::Shutdown => shutdown(),
     };
     let code = result.unwrap_or_else(|error| {
@@ -362,12 +368,74 @@ fn tcp(mut conn: File, port: u16) {
     unsafe { libc::shutdown(conn.as_raw_fd(), libc::SHUT_RDWR) };
 }
 
-fn untar(conn: &File, dest: &str, file: Option<String>) -> io::Result<()> {
+fn listening(mut conn: &File) -> io::Result<()> {
+    let text = ["tcp", "tcp6"].map(|name| fs::read_to_string(format!("/proc/net/{name}")).unwrap_or_default()).concat();
+    let mut ports: Vec<u16> = text
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let port = fields.get(1)?.rsplit(':').next()?;
+            (*fields.get(3)? == "0A").then(|| u16::from_str_radix(port, 16).ok())?
+        })
+        .collect();
+    ports.sort();
+    ports.dedup();
+    send(&mut conn, STDOUT, ports.iter().map(|port| format!("{port}\n")).collect::<String>().as_bytes())
+}
+
+/// Follows a pattern one directory at a time, so that it doesn't read the whole disk.
+fn list(mut conn: &File, pattern: &str) -> io::Result<()> {
+    let mut found = vec![Path::new("/").to_path_buf()];
+    for part in pattern.split('/').filter(|part| !part.is_empty() && *part != ".") {
+        let mut next = Vec::new();
+        for dir in found {
+            if !part.contains(['*', '?', '[']) {
+                next.push(dir.join(part));
+                continue;
+            }
+            for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+                if fits(part, &entry.file_name().to_string_lossy()) {
+                    next.push(entry.path());
+                }
+            }
+        }
+        found = next;
+    }
+    found.sort();
+    for path in found {
+        if let Ok(kind) = fs::metadata(&path) {
+            let end = if kind.is_dir() { "/" } else { "" };
+            send(&mut conn, STDOUT, format!("{}{end}\n", path.display()).as_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+fn untar(conn: &File, dest: &str, file: Option<String>, owner: Option<String>) -> io::Result<()> {
+    let owner = owner.map(|owner| user(&owner)).transpose()?;
+    let own = |path: &Path| match &owner {
+        Some(user) => std::os::unix::fs::lchown(path, Some(user.uid), Some(user.gid)),
+        None => Ok(()),
+    };
     let mut archive = tar::Archive::new(io::BufReader::new(conn));
     archive.set_preserve_permissions(true);
     let Some(name) = file else {
+        let new = !Path::new(dest).exists();
         fs::create_dir_all(dest)?;
-        return archive.unpack(dest);
+        if new {
+            own(Path::new(dest))?;
+        }
+        if owner.is_none() {
+            return archive.unpack(dest);
+        }
+        for entry in archive.entries()? {
+            let mut entry = entry?;
+            let path = Path::new(dest).join(entry.path()?);
+            if entry.unpack_in(dest)? && path != Path::new(dest).join(".") {
+                own(&path)?;
+            }
+        }
+        return Ok(());
     };
     let mut path = Path::new(dest).to_path_buf();
     if dest.ends_with('/') || path.is_dir() {
@@ -378,6 +446,7 @@ fn untar(conn: &File, dest: &str, file: Option<String>) -> io::Result<()> {
     }
     for entry in archive.entries()? {
         entry?.unpack(&path)?;
+        own(&path)?;
     }
     Ok(())
 }

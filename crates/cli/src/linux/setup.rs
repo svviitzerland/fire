@@ -64,7 +64,35 @@ pub fn initrd() -> PathBuf {
     Path::new(ROOT).join("bin/initrd")
 }
 
+/// Whether this is the Linux VM that fire made on a Mac.
+pub fn on_mac() -> bool {
+    std::env::var_os("FIRE_MAC").is_some()
+}
+
+/// Makes sure that the Linux VM on a Mac has enough large pages for a VM of this size in MiB. Cached
+/// files take them apart over time.
+pub fn make_large_pages(memory: u32) {
+    let free = || -> u64 {
+        // Each line has the number of free blocks with 1, 2, 4... pages. From the tenth on, they are large.
+        let text = fs::read_to_string("/proc/buddyinfo").unwrap_or_default();
+        let blocks = text.lines().flat_map(|line| line.split_whitespace().skip(4).enumerate().skip(9));
+        blocks.map(|(order, count)| (count.parse::<u64>().unwrap_or(0) << order) * 4096).sum::<u64>() >> 20
+    };
+    for (file, what) in [("compact_memory", "1"), ("drop_caches", "1"), ("compact_memory", "1")] {
+        if free() >= memory as u64 {
+            return;
+        }
+        let _ = fs::write(Path::new("/proc/sys/vm").join(file), what);
+    }
+}
+
 pub fn ensure() -> Result<()> {
+    if on_mac() {
+        // Apple's chips are slow to look up memory for a VM in a VM. With large pages there is much less
+        // to look up, which makes programs up to 8 times as fast.
+        let _ = fs::write("/sys/kernel/mm/transparent_hugepage/enabled", "always");
+        let _ = fs::write("/sys/kernel/mm/transparent_hugepage/defrag", "always");
+    }
     for dir in ["", "bin", "functions", "images", "networks", "refs", "tmp", "vms"] {
         let path = Path::new(ROOT).join(dir);
         fs::create_dir_all(&path)?;

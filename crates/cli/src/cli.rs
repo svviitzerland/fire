@@ -127,8 +127,13 @@ pub struct Run {
 }
 
 #[derive(Args, Debug, Serialize, Deserialize)]
+#[command(
+    args_override_self = true,
+    after_help = "Every option can also be in a file named fire.toml in the project, such as: port = 3000"
+)]
 pub struct Deploy {
     /// A file with a handler, a project directory, or an image
+    #[arg(default_value = ".")]
     pub source: String,
     /// Command to run instead of the usual one
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -139,9 +144,24 @@ pub struct Deploy {
     /// Put it online at this domain with HTTPS, such as api.example.com. Point the domain at this server
     #[arg(short, long)]
     pub domain: Option<String>,
-    /// The port that the app listens on. The app also gets it as $PORT
-    #[arg(short, long, default_value_t = 8000)]
-    pub port: u16,
+    /// The port that the app listens on, which it also gets as $PORT. Default: fire finds out
+    #[arg(short, long)]
+    pub port: Option<u16>,
+    /// Image to build and run a project in. Default: one that fits its language
+    #[arg(long)]
+    pub image: Option<String>,
+    /// Command that installs packages, instead of the usual one
+    #[arg(long, value_name = "COMMAND")]
+    pub install: Option<String>,
+    /// Command that builds the project, instead of the usual one
+    #[arg(long, value_name = "COMMAND")]
+    pub build: Option<String>,
+    /// Command that starts the project, instead of the usual one
+    #[arg(long, value_name = "COMMAND")]
+    pub start: Option<String>,
+    /// Build with this file. A file named Dockerfile is found without it
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["image", "install", "build"])]
+    pub dockerfile: Option<std::path::PathBuf>,
     /// Most VMs at once. Each one handles one request at a time
     #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..=1000))]
     pub max: u32,
@@ -162,7 +182,7 @@ pub struct Deploy {
 }
 
 /// What both `run` and `deploy` need to make a VM.
-#[derive(Args, Debug, Serialize, Deserialize)]
+#[derive(Args, Clone, Debug, Serialize, Deserialize)]
 pub struct Spec {
     /// Set an environment variable
     #[arg(short, long, value_name = "KEY=VALUE")]
@@ -191,6 +211,65 @@ pub struct Spec {
     /// No network at all, except for published ports. Packages are still installed with one
     #[arg(long, conflicts_with = "lan")]
     pub offline: bool,
+}
+
+/// Reads the command line. What a project has in its `fire.toml` comes before the options from there,
+/// so those win.
+pub fn parse() -> anyhow::Result<Cli> {
+    let args: Vec<String> = std::env::args().collect();
+    let cli = Cli::parse_from(&args);
+    let Command::Deploy(deploy) = &cli.command else { return Ok(cli) };
+    let dir = std::path::Path::new(&deploy.source);
+    let file = dir.join("fire.toml");
+    if !file.is_file() {
+        return Ok(cli);
+    }
+    let text = std::fs::read_to_string(&file).with_context(|| file.display().to_string())?;
+    let options = from_toml(&text, dir).with_context(|| file.display().to_string())?;
+    let all = [&args[..1], &["deploy".into()], &options, &args[2..]].concat();
+    Ok(Cli::try_parse_from(all).unwrap_or_else(|error| {
+        eprintln!("With the options in {}:", file.display());
+        error.exit()
+    }))
+}
+
+/// Turns a `fire.toml` into options. It has no `copy`, so that a project can't reach for other files.
+fn from_toml(text: &str, dir: &std::path::Path) -> anyhow::Result<Vec<String>> {
+    const OPTIONS: [&str; 21] = [
+        "name", "image", "install", "build", "start", "port", "domain", "every", "env", "env-file", "max", "min", "idle",
+        "timeout", "cpus", "memory", "disk", "lan", "offline", "workdir", "dockerfile",
+    ];
+    let table: toml::Table = text.parse()?;
+    let mut options = Vec::new();
+    for (key, value) in table {
+        anyhow::ensure!(OPTIONS.contains(&key.as_str()), "there is no option {key:?}. There are: {}", OPTIONS.join(", "));
+        let plain = |value: &toml::Value| match value {
+            toml::Value::String(text) => Ok(text.clone()),
+            toml::Value::Integer(number) => Ok(number.to_string()),
+            toml::Value::Boolean(yes) => Ok(yes.to_string()),
+            _ => anyhow::bail!("{key} has a value that doesn't fit"),
+        };
+        match (key.as_str(), &value) {
+            ("lan" | "offline", toml::Value::Boolean(yes)) => options.extend(yes.then(|| format!("--{key}"))),
+            ("lan" | "offline", _) => anyhow::bail!("{key} can be true or false"),
+            ("env", toml::Value::Table(pairs)) => {
+                for (name, value) in pairs {
+                    options.push(format!("--env={name}={}", plain(value)?));
+                }
+            }
+            ("env-file" | "dockerfile", value) => {
+                let files = value.as_array().cloned().unwrap_or(vec![value.clone()]);
+                for file in &files {
+                    let path = dir.join(plain(file)?);
+                    let real = path.canonicalize().with_context(|| path.display().to_string())?;
+                    anyhow::ensure!(real.starts_with(dir.canonicalize()?), "{} is outside the project", path.display());
+                    options.push(format!("--{key}={}", path.display()));
+                }
+            }
+            (_, value) => options.push(format!("--{key}={}", plain(value)?)),
+        }
+    }
+    Ok(options)
 }
 
 impl Spec {
@@ -266,6 +345,21 @@ mod tests {
         let Command::Run(run) = cli.command else { panic!() };
         assert_eq!(run.args, ["ls", "-la", "--name"]);
         assert_eq!(run.name, None);
+    }
+
+    #[test]
+    fn options_from_a_file() {
+        let dir = std::path::Path::new(".");
+        let text = "port = 3000\nbuild = \"npm run build\"\nlan = true\noffline = false\n[env]\nA = \"-x y\"\nB = 1";
+        let options = from_toml(text, dir).unwrap();
+        let args = [vec!["fire".into(), "deploy".into()], options, vec!["--port=4000".into(), "-e".into(), "A=2".into(), "x".into()]].concat();
+        let Command::Deploy(deploy) = Cli::parse_from(args).command else { panic!() };
+        assert_eq!((deploy.port, deploy.spec.lan, deploy.spec.offline), (Some(4000), true, false));
+        assert_eq!(deploy.build.as_deref(), Some("npm run build"));
+        assert_eq!(deploy.spec.env, ["A=-x y", "B=1", "A=2"]);
+        for bad in ["copy = \"/etc\"", "env-file = \"../../../x\"", "lan = 1", "port = [1]", "port"] {
+            assert!(from_toml(bad, dir).is_err(), "{bad}");
+        }
     }
 
     #[test]

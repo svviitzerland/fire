@@ -5,16 +5,14 @@ mod linux;
 mod mac;
 mod mcp;
 
-use clap::Parser;
-
 fn main() {
     #[cfg(target_os = "linux")]
     let result = linux::main();
     #[cfg(target_os = "macos")]
-    let result = match cli::Cli::parse() {
+    let result = cli::parse().and_then(|cli| match cli {
         cli::Cli { command: cli::Command::Mcp { dir } } => mcp::serve(dir).map(|_| 0),
         cli => mac::main(cli),
-    };
+    });
     match result {
         Ok(code) => std::process::exit(code),
         Err(error) => {
@@ -22,9 +20,4 @@ fn main() {
             std::process::exit(1);
         }
     }
-}
-
-#[cfg(target_os = "linux")]
-fn parse() -> cli::Cli {
-    cli::Cli::parse()
 }

@@ -14,7 +14,7 @@ const VM: &str = "fire";
 const MISSING: i32 = 211;
 
 pub fn main(mut cli: Cli) -> Result<i32> {
-    if let Cmd::Deploy(Deploy { source, domain, .. }) = &mut cli.command {
+    if let Cmd::Deploy(Deploy { source, domain, dockerfile, .. }) = &mut cli.command {
         if let Some(domain) = domain {
             // Only the Mac itself reaches its Linux VM.
             let local = [".localhost", ".test"].iter().any(|end| domain.ends_with(end));
@@ -22,6 +22,9 @@ pub fn main(mut cli: Cli) -> Result<i32> {
         }
         if Path::new(source).exists() {
             *source = shared(source)?;
+        }
+        if let Some(file) = dockerfile {
+            *file = shared(file.to_str().context("the path isn't UTF-8")?)?.into();
         }
     }
     match &mut cli.command {
@@ -131,7 +134,7 @@ fn remote(cli: &Cli, raw: bool) -> Result<Command> {
     ssh.arg(if terminal && !raw { "-t" } else { "-T" }).arg(format!("lima-{VM}"));
     let term = std::env::var("TERM").unwrap_or_else(|_| "xterm".into());
     ssh.arg(format!(
-        "test -x {0} || exit {MISSING}; exec sudo env TERM={1} {0} --json {2}",
+        "test -x {0} || exit {MISSING}; exec sudo env TERM={1} FIRE_MAC=1 {0} --json {2}",
         binary(),
         quote(&term),
         quote(&serde_json::to_string(cli)?)
@@ -169,8 +172,10 @@ fn prepare() -> Result<()> {
     }
     let path = binary();
     let dir = path.rsplit_once('/').unwrap().0;
+    // Another fire may do the same right now.
+    let new = format!("{path}.{}", std::process::id());
     let script = format!(
-        "sudo mkdir -p {dir} && sudo tee {path}.new >/dev/null && sudo chmod 755 {path}.new && sudo mv {path}.new {path} && \
+        "sudo mkdir -p {dir} && sudo tee {new} >/dev/null && sudo chmod 755 {new} && sudo mv {new} {path} && \
          sudo find /usr/local/lib/fire -mindepth 1 -maxdepth 1 -not -path {dir} -exec rm -r {{}} +"
     );
     let mut child = ssh()?.args(["-T", &format!("lima-{VM}"), &script]).stdin(Stdio::piped()).spawn()?;

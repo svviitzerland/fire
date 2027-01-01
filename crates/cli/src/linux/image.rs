@@ -20,9 +20,17 @@ pub struct Image {
     entrypoint: Vec<String>,
     cmd: Vec<String>,
     pub defaults: Exec,
+    /// The port that the image says it listens on.
+    #[serde(default)]
+    pub port: Option<u16>,
 }
 
 impl Image {
+    /// The entrypoint and the command.
+    pub fn command_parts(&self) -> (Vec<String>, Vec<String>) {
+        (self.entrypoint.clone(), self.cmd.clone())
+    }
+
     /// Like Docker, arguments replace the image's command but not its entrypoint.
     pub fn command(&self, args: Vec<String>) -> Vec<String> {
         let args = if args.is_empty() { self.cmd.clone() } else { args };
@@ -284,7 +292,30 @@ impl Drop for Temp {
     }
 }
 
+/// Of several ports, the one that is most likely the website.
+pub fn main_port(ports: impl Iterator<Item = u16>) -> Option<u16> {
+    ports.min_by_key(|port| (*port != 80, *port == 443, *port))
+}
+
+/// The image without any files that a Dockerfile can start from.
+fn scratch() -> Result<Image> {
+    let home = Path::new(ROOT).join("images/scratch");
+    let image = Image { disk: home.join("disk.ext4"), entrypoint: vec![], cmd: vec![], defaults: Exec::default(), port: None };
+    if !image.disk.exists() {
+        let temp = Temp(Path::new(ROOT).join("tmp").join(random(8)?));
+        fs::create_dir(&temp.0)?;
+        let disk = temp.0.join("disk.ext4");
+        tool("mkfs.ext4", &["-q", "-F", "-m", "0", "-O", "^has_journal", disk.to_str().unwrap(), "8M"])?;
+        fs::create_dir_all(&home)?;
+        fs::rename(disk, &image.disk)?;
+    }
+    Ok(image)
+}
+
 pub fn get(text: &str, update: bool) -> Result<Image> {
+    if text == "scratch" {
+        return scratch();
+    }
     let name = Name::parse(text)?;
     let root = Path::new(ROOT);
     let reference = name.reference();
@@ -436,6 +467,7 @@ fn build(registry: &mut Registry, hash: &str, manifest: &Value) -> Result<Image>
         disk: home.join("disk.ext4"),
         entrypoint: strings("Entrypoint"),
         cmd: strings("Cmd"),
+        port: main_port(ports(&config)),
         defaults: Exec { env: strings("Env"), cwd: string("WorkingDir"), user: string("User"), ..Default::default() },
     };
     fs::write(result.join("image.json"), serde_json::to_vec(&image)?)?;
@@ -444,6 +476,10 @@ fn build(registry: &mut Registry, hash: &str, manifest: &Value) -> Result<Image>
         ensure!(home.join("image.json").exists(), "could not save the image: {error}");
     }
     Ok(image)
+}
+
+fn ports(config: &Value) -> impl Iterator<Item = u16> + '_ {
+    config["config"]["ExposedPorts"].as_object().into_iter().flat_map(|ports| ports.keys()).filter_map(|port| port.strip_suffix("/tcp")?.parse().ok())
 }
 
 fn measure(dir: &Path, bytes: &mut u64, files: &mut u64) -> Result<()> {

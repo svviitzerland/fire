@@ -4,8 +4,8 @@
 //! it. Like on AWS Lambda, a VM handles one request at a time, and is used again for the next one.
 
 use super::vm::{self, Vm};
-use super::{client, domain, memory, random, schedule, table, work::{self, Turn}, Plan, ROOT};
-use crate::cli::Deploy;
+use super::{client, docker, domain, layers, memory, project, random, schedule, table, work::{self, Turn}, Plan, ROOT};
+use crate::cli::{Deploy, Spec};
 use anyhow::{bail, ensure, Context, Result};
 use fire_proto::Action;
 use serde::{Deserialize, Serialize};
@@ -117,17 +117,10 @@ pub fn log(name: &str) -> Option<PathBuf> {
     Function::load(name).ok().map(|_| log_path(name))
 }
 
-/// How to run a source that isn't an image.
-struct Recipe {
-    image: &'static str,
-    /// Runs once, before the app starts.
-    install: Option<&'static str>,
-    start: Vec<String>,
-}
-
-const RUNTIMES: [(&str, &str); 4] = [
+const RUNTIMES: [(&str, &str); 5] = [
     ("python.py", include_str!("../runtimes/python.py")),
     ("node.mjs", include_str!("../runtimes/node.mjs")),
+    ("static.mjs", include_str!("../runtimes/static.mjs")),
     ("random.cjs", include_str!("../runtimes/random.cjs")),
     ("hooks/sitecustomize.py", include_str!("../runtimes/sitecustomize.py")),
 ];
@@ -163,38 +156,6 @@ fn rehearse(function: &Function) -> Result<()> {
     asked.map_or(Ok(()), |asked| memory::learn(&function.saved(), &asked))
 }
 
-const PYTHON: &str = "python:3.13-slim";
-const NODE: &str = "node:22-slim";
-
-fn recipe(path: &Path) -> Result<Recipe> {
-    let words = |words: &[&str]| words.iter().map(|word| word.to_string()).collect::<Vec<_>>();
-    let has = |name: &str| path.join(name).is_file();
-    if path.is_file() {
-        let file = format!("/app/{}", path.file_name().unwrap_or_default().to_string_lossy());
-        return match path.extension().and_then(|end| end.to_str()) {
-            Some("py") => Ok(Recipe { image: PYTHON, install: None, start: words(&["python", "-u", "/fire/python.py", &file]) }),
-            Some("js" | "mjs") => Ok(Recipe { image: NODE, install: None, start: words(&["node", "/fire/node.mjs", &file]) }),
-            _ => bail!("{} is not a .py, .js or .mjs file", path.display()),
-        };
-    }
-    if has("package.json") {
-        let install = if has("package-lock.json") { "npm ci --omit=dev" } else { "npm install --omit=dev" };
-        return Ok(Recipe { image: NODE, install: Some(install), start: words(&["npm", "start"]) });
-    }
-    if let Some(file) = ["main.py", "app.py", "server.py"].into_iter().find(|name| has(name)) {
-        let install = has("requirements.txt").then_some("pip install --no-cache-dir --root-user-action=ignore -r requirements.txt");
-        return Ok(Recipe { image: PYTHON, install, start: words(&["python", "-u", file]) });
-    }
-    if has("index.html") {
-        return Ok(Recipe { image: PYTHON, install: None, start: words(&["sh", "-c", "exec python -m http.server $PORT"]) });
-    }
-    bail!(
-        "can't tell how to run {}. It needs a package.json, a main.py, app.py or server.py, or an index.html. \
-         For anything else, deploy an image: fire deploy --copy . IMAGE COMMAND",
-        path.display()
-    )
-}
-
 fn name_of(source: &str) -> String {
     let last = source.trim_end_matches('/').rsplit('/').next().unwrap_or("");
     let stem = last.split(['.', ':', '@']).next().unwrap_or("").to_lowercase();
@@ -202,8 +163,170 @@ fn name_of(source: &str) -> String {
     name.trim_matches('-').to_owned()
 }
 
+/// The least memory of a VM that installs and builds. The app gets its own size afterwards.
+const BUILD_MEMORY: u32 = 2048;
+
+/// Makes a VM with everything that the app needs, ready to start it.
+fn make(options: &mut Deploy, path: Option<&Path>, name: String) -> Result<vm::Temporary> {
+    let (cpus, memory) = (options.spec.cpus, options.spec.memory);
+    options.spec.read_env_files()?;
+    let port = |port: Option<u16>| format!("PORT={}", port.unwrap_or(8000));
+    let Some(path) = path else {
+        ensure!(
+            [&options.image, &options.install, &options.build].iter().all(|option| option.is_none()),
+            "--image, --install and --build are for a directory"
+        );
+        let image = super::image::get(&options.source, false)?;
+        if let (Some(start), true) = (options.start.take(), options.args.is_empty()) {
+            options.args = project::shell(&start);
+        }
+        options.spec.env.insert(0, port(options.port.or(image.port)));
+        return Plan::new(options.spec.clone(), options.source.clone(), std::mem::take(&mut options.args))?.boot(Some(name), vec![], true);
+    };
+    // Builders get more memory, as long as the machine has it.
+    let spare = ((free_memory().saturating_sub(SPARE_MEMORY)) >> 20) as u32;
+    let builder = || Spec { memory: memory.max(BUILD_MEMORY.min(spare)), ..options.spec.clone() };
+
+    let custom = options.image.is_some() || options.install.is_some() || options.build.is_some();
+    let dockerfile = options.dockerfile.clone().or_else(|| Some(path.join("Dockerfile")).filter(|file| file.is_file() && !custom));
+    if let Some(file) = dockerfile {
+        ensure!(path.is_dir(), "a Dockerfile needs a directory, not a file");
+        eprintln!("Building the Dockerfile...");
+        let spec = || Spec { env: vec![], copy: vec![], workdir: None, ..builder() };
+        let docker::Ready { mut guard, mut defaults, args, port: found } = docker::build(&file, path, name, &options.spec.env, &spec)?;
+        for copy in &options.spec.copy {
+            let (from, to) = copy.split_once(':').unwrap_or((copy, "/app"));
+            client::copy_in(&guard.vm, Path::new(from), to)?;
+        }
+        defaults.env.push(port(options.port.or(found)));
+        defaults.env.append(&mut options.spec.env);
+        defaults.cwd = options.spec.workdir.take().unwrap_or(defaults.cwd);
+        let args = match options.start.take() {
+            _ if !options.args.is_empty() => std::mem::take(&mut options.args),
+            Some(start) => project::shell(&start),
+            None => args,
+        };
+        ensure!(!args.is_empty(), "the Dockerfile has no CMD, so add one, or a start command in fire.toml");
+        (guard.vm.defaults, guard.vm.args) = (defaults, args);
+        guard.vm.restart(cpus, memory)?;
+        return Ok(guard);
+    }
+
+    let mut recipe = project::recipe(path)?;
+    for (option, part) in [(&mut options.install, &mut recipe.install), (&mut options.build, &mut recipe.build)] {
+        if let Some(command) = option.take() {
+            *part = Some(command).filter(|command| !command.trim().is_empty());
+            // It can depend on any file.
+            recipe.lists.clear();
+        }
+    }
+    if let Some(image) = options.image.take() {
+        recipe.image = image;
+    }
+    if let Some(start) = options.start.take() {
+        recipe.start = project::shell(&start);
+    }
+    if !options.args.is_empty() {
+        recipe.start = std::mem::take(&mut options.args);
+    }
+    project::complete(&recipe, path)?;
+    if !recipe.kind.is_empty() && path.is_dir() {
+        eprintln!("This is {}.", recipe.kind);
+    }
+    let builds = recipe.install.is_some() || recipe.build.is_some();
+    let base = super::image::get(&recipe.image, false)?.disk;
+    let key = recipe.install.as_ref().filter(|_| !recipe.lists.is_empty()).map(|install| {
+        let lists = recipe.lists.iter().map(|name| format!("{name}\0{}\0", fs::read_to_string(path.join(name)).unwrap_or_default())).collect::<String>();
+        layers::key(&[&base.display().to_string(), &options.spec.disk.to_string(), &options.spec.env.join("\0"), install, &lists])
+    });
+    let installed = key.as_deref().and_then(layers::find);
+    // Without anything to build, it can have its own size right away.
+    let heavy = recipe.build.is_some() || (recipe.install.is_some() && installed.is_none());
+    let mut spec = if heavy { builder() } else { options.spec.clone() };
+    spec.workdir.get_or_insert("/app".into());
+    spec.env.insert(0, port(options.port));
+    let mut plan = Plan::new(spec, recipe.image, vec!["-".into()])?;
+    plan.disk = installed.clone();
+    let mut guard = plan.boot(Some(name), vec![], true)?;
+    // Not after the entrypoint of the image, which is for its own command.
+    guard.vm.args = recipe.start;
+    let run = |vm: &Vm, command: &str| client::run(vm, fire_proto::Exec { args: project::shell(command), ..vm.defaults.clone() });
+    if path.is_dir() {
+        if installed.is_some() {
+            // The files of the deploy that installed them.
+            let keep: String = recipe.skip.iter().map(|name| format!(" ! -name {name}")).collect();
+            let code = run(&guard.vm, &format!("find /app -mindepth 1 -maxdepth 1{keep} -exec rm -rf {{}} +"))?;
+            ensure!(code == 0, "could not replace the files");
+        }
+        let skip = |path: &Path| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            [".git", ".DS_Store"].contains(&&*name) || (builds && recipe.skip.contains(&&*name))
+        };
+        client::copy_dir(&guard.vm, path, "/app", None, &skip)?;
+    } else {
+        client::copy_file(&guard.vm, path, "/app/", None)?;
+    }
+    let step = |what: &str, command: &str| -> Result<()> {
+        eprintln!("{what}...");
+        ensure!(run(&guard.vm, command)? == 0, "`{command}` failed. Another command, or another image, can be in a file named fire.toml");
+        Ok(())
+    };
+    match &recipe.install {
+        Some(_) if installed.is_some() => eprintln!("The packages are still the same."),
+        Some(command) => {
+            step("Installing packages", command)?;
+            if let Some(key) = &key {
+                layers::keep(key, &guard.vm);
+            }
+        }
+        None => {}
+    }
+    if let Some(command) = &recipe.build {
+        step("Building", command)?;
+    }
+    if heavy {
+        guard.vm.restart(cpus, memory)?;
+    }
+    Ok(guard)
+}
+
+/// Waits until the app listens, and returns where. An app can have its own idea about the port.
+fn wait_for_port(vm: &Vm, guess: u16, sure: bool) -> Result<u16> {
+    let start = Instant::now();
+    let mut other: Option<(u16, Instant)> = None;
+    loop {
+        if client::tcp(vm, guess).is_ok() {
+            return Ok(guess);
+        }
+        let waited = start.elapsed() > Duration::from_secs(60);
+        if waited || !vm.is_running() {
+            let log = fs::read_to_string(vm.log()).unwrap_or_default();
+            let lines: Vec<&str> = log.lines().collect();
+            let found = other.map_or(String::new(), |(port, _)| format!(", but on {port}"));
+            let what = if waited { format!("doesn't listen on port {guess} after a minute{found}") } else { "ended".into() };
+            bail!("the app {what}. Its output:\n{}", lines[lines.len().saturating_sub(20)..].join("\n"));
+        }
+        let ports = client::ask(vm, Action::Listening).unwrap_or_default();
+        let found = ports.iter().filter_map(|port| port.parse().ok()).find(|port| client::tcp(vm, *port).is_ok());
+        other = match (found, other) {
+            (Some(port), Some((old, since))) if port == old => {
+                // It may still open the right one.
+                if !sure && since.elapsed() > Duration::from_secs(1) {
+                    eprintln!("It listens on port {port}.");
+                    return Ok(port);
+                }
+                other
+            }
+            (Some(port), _) => Some((port, Instant::now())),
+            (None, _) => None,
+        };
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 pub fn deploy(options: Deploy) -> Result<()> {
     let result = try_deploy(options);
+    layers::clean();
     if result.is_err() {
         let _ = domain::stop_unused();
     }
@@ -217,7 +340,7 @@ fn try_deploy(mut options: Deploy) -> Result<()> {
     ensure!(options.min <= options.max, "--min can't be more than --max, which is {}", options.max);
     let path = Path::new(&options.source);
     let path = if path.exists() { Some(path.canonicalize()?) } else { None };
-    let name = match options.name {
+    let name = match options.name.take() {
         Some(name) => name,
         None => name_of(path.as_ref().map_or(options.source.clone(), |path| path.display().to_string()).as_str()),
     };
@@ -228,58 +351,30 @@ fn try_deploy(mut options: Deploy) -> Result<()> {
     let old = Function::load(&name).ok();
     let old_domain = old.as_ref().and_then(|old| old.domain.clone());
     // Deploying again keeps the domain.
-    let domain = options.domain.map(|domain| domain.to_ascii_lowercase()).or(old_domain.clone());
+    let domain = options.domain.take().map(|domain| domain.to_ascii_lowercase()).or(old_domain.clone());
     if let Some(domain) = &domain {
         domain::prepare(domain, &name, gateway_address().or_else(saved_address).unwrap_or(DEFAULT))?;
     }
 
-    let mut install = None;
-    let image = match &path {
-        Some(path) => {
-            let recipe = recipe(path)?;
-            options.spec.copy.insert(0, path.to_str().context("the path isn't UTF-8")?.to_owned());
-            if options.args.is_empty() {
-                options.args = recipe.start;
-            }
-            install = recipe.install;
-            recipe.image.to_owned()
-        }
-        None => options.source,
-    };
-    options.spec.env.insert(0, format!("PORT={}", options.port));
-
     let version = random(4)?;
     // Only its copies are cut off. Installing packages needs a network.
     let offline = std::mem::take(&mut options.spec.offline);
-    let mut plan = Plan::new(options.spec, image, options.args)?;
-    add_hooks(&mut plan.defaults.env);
-    let guard = plan.boot(Some(format!("{name}-{version}")), vec![], true)?;
-    let vm = &guard.vm;
+    let mut guard = make(&mut options, path.as_deref(), format!("{name}-{version}"))?;
+    let vm = &mut guard.vm;
+    let wanted = options.port;
+    let guess = wanted.or(vm.defaults.env.iter().rev().find_map(|pair| pair.strip_prefix("PORT=")?.parse().ok())).unwrap_or(8000);
     for (file, text) in RUNTIMES {
         client::write(vm, &format!("/fire/{file}"), text.as_bytes())?;
     }
-    if let Some(command) = install {
-        eprintln!("Installing packages...");
-        let args = ["sh", "-c", command].map(String::from).into();
-        ensure!(client::run(vm, fire_proto::Exec { args, ..vm.defaults.clone() })? == 0, "`{command}` failed");
-    }
+    add_hooks(&mut vm.defaults.env);
     eprintln!("Starting the app...");
     client::call(vm, Action::Start(vm.main()))?;
-    let start = Instant::now();
-    while client::tcp(vm, options.port).is_err() {
-        let waited = start.elapsed() > Duration::from_secs(60);
-        if waited || !vm.is_running() {
-            let log = fs::read_to_string(vm.log()).unwrap_or_default();
-            let lines: Vec<&str> = log.lines().collect();
-            let what = if waited { format!("doesn't listen on port {} after a minute", options.port) } else { "ended".into() };
-            bail!("the app {what}. Its output:\n{}", lines[lines.len().saturating_sub(20)..].join("\n"));
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    let port = wait_for_port(vm, guess, wanted.is_some())?;
+    let vm = &guard.vm;
     let function = Function {
         name,
         version,
-        port: options.port,
+        port,
         max: options.max,
         min: options.min,
         idle: options.idle,

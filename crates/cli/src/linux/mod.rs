@@ -1,10 +1,13 @@
 mod cage;
 mod client;
+mod docker;
 mod domain;
 mod functions;
 mod image;
+mod layers;
 mod memory;
 mod net;
+mod project;
 mod schedule;
 mod setup;
 mod vm;
@@ -33,7 +36,7 @@ pub fn main() -> Result<i32> {
     }
     let cli = match args.get(1).map(String::as_str) {
         Some("--json") => serde_json::from_str(args.get(2).context("no command")?)?,
-        _ => crate::parse(),
+        _ => crate::cli::parse()?,
     };
     let cli = match cli {
         crate::cli::Cli { command: Command::Mcp { dir } } => return crate::mcp::serve(dir).map(|_| 0),
@@ -207,6 +210,8 @@ struct Plan {
     defaults: fire_proto::Exec,
     args: Vec<String>,
     copies: Vec<(String, String)>,
+    /// The disk to start with, if not an empty one.
+    disk: Option<std::path::PathBuf>,
 }
 
 impl Plan {
@@ -235,7 +240,7 @@ impl Plan {
         defaults.cwd = spec.workdir.take().unwrap_or(defaults.cwd);
         let args = image.command(args);
         ensure!(!args.is_empty(), "{} has no command of its own. Add one after its name", image_name);
-        Ok(Plan { spec, image: image_name, base: image.disk, defaults, args, copies })
+        Ok(Plan { spec, image: image_name, base: image.disk, defaults, args, copies, disk: None })
     }
 
     /// Creates the VM and boots it. Its main command doesn't run yet.
@@ -255,7 +260,10 @@ impl Plan {
         })?;
         // Nothing is left behind if this fails or ends.
         let guard = vm::Temporary::new(&vm);
-        vm.start_up()?;
+        match &self.disk {
+            Some(disk) => vm.boot_with(disk)?,
+            None => vm.start_up()?,
+        }
         for (from, to) in self.copies {
             client::copy_in(&vm, Path::new(&from), &to)?;
         }

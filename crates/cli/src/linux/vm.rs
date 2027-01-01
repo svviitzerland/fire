@@ -184,14 +184,20 @@ impl Vm {
         fs::set_permissions(vm.jail(), fs::Permissions::from_mode(0o700))?;
         symlink(&vm.base, vm.jail().join("image.ext4"))?;
         chown(vm.jail(), Some(vm.uid()), Some(vm.uid()))?;
-        // It can hold secrets from -e.
-        let path = vm.dir().join("vm.json");
-        let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
-        file.write_all(&serde_json::to_vec_pretty(&vm)?)?;
+        vm.describe()?;
         if network.is_some() {
             let _ = fs::remove_file(ready_network(index));
         }
         Ok(vm)
+    }
+
+    /// It can hold secrets from -e.
+    fn describe(&self) -> Result<()> {
+        let (path, new) = (self.dir().join("vm.json"), self.dir().join("vm.json.new"));
+        let _ = fs::remove_file(&new);
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&new)?;
+        file.write_all(&serde_json::to_vec_pretty(self)?)?;
+        Ok(fs::rename(new, path)?)
     }
 
     /// The process, if it is still the one we started and not another with the same number.
@@ -268,6 +274,9 @@ impl Vm {
         });
         fs::write(self.dir().join("config.json"), serde_json::to_vec(&config)?)?;
         let _turn = boot_turn()?;
+        if setup::on_mac() {
+            setup::make_large_pages(self.memory);
+        }
         self.network()?;
         self.launch(&["--config-file", "../config.json"])?;
         self.ready()
@@ -298,6 +307,10 @@ impl Vm {
     /// Starts a new VM. Booting is the same for all VMs of an image and a size, so only the first one
     /// does it, and the others wake up from what it saved then.
     pub fn start_up(&self) -> Result<()> {
+        // Saved memory never gets large pages, and there they matter more than the time to boot.
+        if setup::on_mac() {
+            return self.boot();
+        }
         let booted = self.booted();
         if booted.exists() {
             if self.take(&booted).and_then(|_| self.network()).and_then(|_| self.wake(None)).is_ok() {
@@ -322,7 +335,7 @@ impl Vm {
         self.base.with_file_name(format!("booted-{build}-{}-{}-{}", self.cpus, self.memory, self.disk))
     }
 
-    /// Starts from the snapshot in the jail. With    /// Starts from the snapshot in the jail. With `fast`, fire hands it the memory it is going to need.
+    /// Starts from the snapshot in the jail. With `fast`, fire hands it the memory it is going to need.
     fn wake(&self, fast: Option<&Path>) -> Result<Option<memory::Asked>> {
         self.own(&self.jail().join("disk.ext4"))?;
         self.launch(&[])?;
@@ -379,6 +392,22 @@ impl Vm {
         }
         self.kill();
         Ok(())
+    }
+
+    /// Boots with a copy of a disk that `save_disk` made.
+    pub fn boot_with(&self, disk: &Path) -> Result<()> {
+        let own = self.jail().join("disk.ext4");
+        copy_disk(disk, &own).context("could not copy the disk")?;
+        self.own(&own)?;
+        self.boot()
+    }
+
+    /// Boots it again with another size. Its disk stays.
+    pub fn restart(&mut self, cpus: u8, memory: u32) -> Result<()> {
+        self.stop()?;
+        (self.cpus, self.memory) = (cpus, memory);
+        self.describe()?;
+        self.boot()
     }
 
     fn wait(&self, limit: Duration) {
@@ -489,11 +518,22 @@ pub fn save(source: &Vm, targets: &[PathBuf]) -> Result<()> {
     saved
 }
 
+/// Copies the disk of a running VM, which the guest has just synced.
+pub fn save_disk(vm: &Vm, target: &Path) -> Result<()> {
+    vm.api("PATCH", "/vm", json!({ "state": "Paused" }))?;
+    let copied = copy_disk(&vm.jail().join("disk.ext4"), target);
+    vm.api("PATCH", "/vm", json!({ "state": "Resumed" }))?;
+    copied
+}
+
 /// CPUs, memory and disk of a VM if nobody says something else.
 pub const USUAL: [u32; 3] = [2, 512, 10];
 
 /// Lets another process save a booted VM, which takes longer than anybody wants to wait.
 pub fn prepare_booted(base: &Path, size: [u32; 3]) -> Result<()> {
+    if setup::on_mac() {
+        return Ok(());
+    }
     let mut command = std::process::Command::new(std::env::current_exe()?);
     command.arg("--save-booted").arg(base).args(size.map(|number| number.to_string()));
     let nothing = std::process::Stdio::null;
@@ -737,10 +777,17 @@ impl Temporary {
 
     /// Also deletes the VM if this process has to end early.
     pub fn new(vm: &Vm) -> Temporary {
-        let doomed = vm.clone();
-        watch(move || {
-            let _ = doomed.remove();
-        });
+        // A build has several VMs.
+        static DOOMED: Mutex<Vec<Vm>> = Mutex::new(Vec::new());
+        let mut doomed = DOOMED.lock().unwrap();
+        doomed.push(vm.clone());
+        if doomed.len() == 1 {
+            watch(|| {
+                for vm in DOOMED.lock().unwrap().iter() {
+                    let _ = vm.remove();
+                }
+            });
+        }
         Temporary::owned(vm.clone())
     }
 

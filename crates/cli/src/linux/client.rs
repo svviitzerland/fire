@@ -62,7 +62,7 @@ pub fn call(vm: &Vm, action: Action) -> Result<()> {
 /// Writes a file in the VM.
 pub fn write(vm: &Vm, path: &str, data: &[u8]) -> Result<()> {
     let name = path.rsplit('/').next().unwrap_or(path);
-    let stream = request(vm, Action::Untar { dest: path.into(), file: Some(name.into()) })?;
+    let stream = request(vm, Action::Untar { dest: path.into(), file: Some(name.into()), owner: None })?;
     let mut builder = tar::Builder::new(BufWriter::new(&stream));
     let mut header = tar::Header::new_gnu();
     header.set_size(data.len() as u64);
@@ -72,9 +72,18 @@ pub fn write(vm: &Vm, path: &str, data: &[u8]) -> Result<()> {
     succeed(&mut &stream, io::sink())
 }
 
-/// Runs a command, with its output on stderr.
+/// Runs a command without input, with its output on stderr.
 pub fn run(vm: &Vm, exec: Exec) -> Result<i32> {
-    finish(&mut request(vm, Action::Exec(exec))?, io::stderr(), io::stderr())
+    let mut stream = request(vm, Action::Exec(exec))?;
+    send(&mut stream, STDIN_EOF, &[])?;
+    finish(&mut stream, io::stderr(), io::stderr())
+}
+
+/// The answer to a question, line by line.
+pub fn ask(vm: &Vm, action: Action) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    succeed(&mut request(vm, action)?, &mut out)?;
+    Ok(String::from_utf8_lossy(&out).lines().map(String::from).collect())
 }
 
 pub fn tcp(vm: &Vm, port: u16) -> Result<UnixStream> {
@@ -87,7 +96,7 @@ pub fn copy_in(vm: &Vm, from: &Path, to: &str) -> Result<()> {
     let real = std::fs::canonicalize(from).with_context(|| from.display().to_string())?;
     let name = real.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let file = (!real.is_dir()).then(|| name.clone());
-    let stream = request(vm, Action::Untar { dest: to.into(), file })?;
+    let stream = request(vm, Action::Untar { dest: to.into(), file, owner: None })?;
     let mut builder = tar::Builder::new(BufWriter::with_capacity(256 << 10, &stream));
     builder.follow_symlinks(false);
     let sent = if real.is_dir() { builder.append_dir_all(".", &real) } else { builder.append_path_with_name(&real, name) };
@@ -98,6 +107,62 @@ pub fn copy_in(vm: &Vm, from: &Path, to: &str) -> Result<()> {
         }
     }
     let _ = builder.into_inner().and_then(|mut out| out.flush());
+    succeed(&mut &stream, io::sink())
+}
+
+/// Copies what is in a directory, without what `skip` says no to. It gets paths inside of `from`.
+pub fn copy_dir(vm: &Vm, from: &Path, to: &str, owner: Option<String>, skip: &dyn Fn(&Path) -> bool) -> Result<()> {
+    fn add(builder: &mut tar::Builder<impl Write>, root: &Path, inside: &Path, skip: &dyn Fn(&Path) -> bool) -> Result<()> {
+        let mut entries = std::fs::read_dir(root.join(inside))?.collect::<io::Result<Vec<_>>>()?;
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let (name, kind) = (inside.join(entry.file_name()), entry.file_type()?);
+            let left_out = skip(&name);
+            if !left_out && (kind.is_dir() || kind.is_file() || kind.is_symlink()) {
+                builder.append_path_with_name(entry.path(), &name)?;
+            }
+            // Something in it may be wanted, as in a .dockerignore with "!".
+            if kind.is_dir() && !(left_out && skip(&name.join("\0"))) {
+                add(builder, root, &name, skip)?;
+            }
+        }
+        Ok(())
+    }
+    let stream = request(vm, Action::Untar { dest: to.into(), file: None, owner })?;
+    let mut builder = tar::Builder::new(BufWriter::with_capacity(256 << 10, &stream));
+    builder.follow_symlinks(false);
+    let sent = add(&mut builder, from, Path::new(""), skip);
+    let finished = builder.into_inner().and_then(|mut out| out.flush());
+    if sent.is_ok() && finished.is_ok() {
+        return succeed(&mut &stream, io::sink());
+    }
+    // The guest knows better than a broken pipe, but only if it is the one that gave up.
+    let broken = |error: &anyhow::Error| {
+        error.downcast_ref::<io::Error>().is_some_and(|error| matches!(error.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset))
+    };
+    match sent {
+        Err(error) if !broken(&error) => Err(error),
+        _ => succeed(&mut &stream, io::sink()).and(Err(anyhow::anyhow!("could not copy {}", from.display()))),
+    }
+}
+
+/// Copies one file, which may get another name.
+pub fn copy_file(vm: &Vm, from: &Path, to: &str, owner: Option<String>) -> Result<()> {
+    let real = std::fs::canonicalize(from).with_context(|| from.display().to_string())?;
+    let name = from.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let stream = request(vm, Action::Untar { dest: to.into(), file: Some(name.clone()), owner })?;
+    let mut builder = tar::Builder::new(BufWriter::with_capacity(256 << 10, &stream));
+    builder.append_path_with_name(real, name)?;
+    let _ = builder.into_inner().and_then(|mut out| out.flush());
+    succeed(&mut &stream, io::sink())
+}
+
+/// Copies from one VM to another.
+pub fn copy_between(source: &Vm, from: &str, vm: &Vm, to: &str, owner: Option<String>) -> Result<()> {
+    let name = from.rsplit('/').find(|part| !part.is_empty()).unwrap_or("").to_owned();
+    let file = (!from.ends_with('/')).then_some(name);
+    let stream = request(vm, Action::Untar { dest: to.into(), file, owner })?;
+    copy_out(source, from, BufWriter::with_capacity(256 << 10, &stream))?;
     succeed(&mut &stream, io::sink())
 }
 

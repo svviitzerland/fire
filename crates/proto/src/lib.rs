@@ -41,9 +41,21 @@ pub enum Action {
     /// Connects to a TCP port in the guest. Answers one byte, then carries raw data.
     Tcp { port: u16 },
     /// Unpacks the tar archive that follows. `file` is the source's name if it is a single file.
-    Untar { dest: String, file: Option<String> },
+    /// `owner` is a user, and maybe a group, that the files belong to. Otherwise root.
+    Untar {
+        dest: String,
+        file: Option<String>,
+        #[serde(default)]
+        owner: Option<String>,
+    },
+    /// Sends the paths that fit a pattern, one on each line as `STDOUT`. Directories end with a slash.
+    List { pattern: String },
+    /// Sends the TCP ports that something listens on, one on each line as `STDOUT`.
+    Listening,
     /// Sends a tar archive as `STDOUT` frames.
     Tar { path: String },
+    /// Writes everything to the disk.
+    Sync,
     /// Stops every process, syncs the disk, and powers off.
     Shutdown,
 }
@@ -87,9 +99,62 @@ pub fn exit_code(data: &[u8]) -> i32 {
     data.try_into().map(i32::from_be_bytes).unwrap_or(1)
 }
 
+/// Whether a path fits a pattern with `*`, `?`, `[a-z]` and `**`, as in a Dockerfile.
+pub fn fits(pattern: &str, path: &str) -> bool {
+    fn parts(text: &str) -> Vec<&str> {
+        text.split('/').filter(|part| !part.is_empty() && *part != ".").collect()
+    }
+    fn all(pattern: &[&str], path: &[&str]) -> bool {
+        match (pattern.split_first(), path.split_first()) {
+            (None, None) => true,
+            (Some((&"**", rest)), _) => (0..=path.len()).any(|skip| all(rest, &path[skip..])),
+            (Some((first, rest)), Some((name, others))) => {
+                one(&first.chars().collect::<Vec<_>>(), &name.chars().collect::<Vec<_>>()) && all(rest, others)
+            }
+            _ => false,
+        }
+    }
+    fn one(pattern: &[char], name: &[char]) -> bool {
+        match (pattern, name) {
+            ([], []) => true,
+            (['*', rest @ ..], _) => (0..=name.len()).any(|skip| one(rest, &name[skip..])),
+            (['?', rest @ ..], [_, others @ ..]) => one(rest, others),
+            (['[', rest @ ..], [letter, others @ ..]) if rest.contains(&']') => {
+                let end = rest.iter().position(|c| *c == ']').unwrap();
+                let (set, not) = match &rest[..end] {
+                    ['^' | '!', set @ ..] => (set, true),
+                    set => (set, false),
+                };
+                let mut found = set.contains(letter);
+                for range in set.windows(3).filter(|range| range[1] == '-') {
+                    found |= (range[0]..=range[2]).contains(letter);
+                }
+                found != not && one(&rest[end + 1..], others)
+            }
+            (['\\', letter, rest @ ..], [other, others @ ..]) => letter == other && one(rest, others),
+            ([letter, rest @ ..], [other, others @ ..]) => letter == other && one(rest, others),
+            _ => false,
+        }
+    }
+    all(&parts(pattern), &parts(path))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn patterns() {
+        for (pattern, path) in [
+            ("package*.json", "package-lock.json"), ("a/*/c", "a/b/c"), ("**/*.md", "x.md"), ("**/*.md", "a/b/x.md"),
+            ("a/**", "a/b/c"), ("file[0-9].?s", "file7.ts"), ("./src/", "src"), ("[!a]b", "cb"),
+        ] {
+            assert!(fits(pattern, path), "{pattern} {path}");
+        }
+        for (pattern, path) in [("*.json", "a/b.json"), ("a", "a/b"), ("[^a]b", "ab"), ("a*", "b")] {
+            assert!(!fits(pattern, path), "{pattern} {path}");
+        }
+    }
 
     #[test]
     fn frames_round_trip() {
