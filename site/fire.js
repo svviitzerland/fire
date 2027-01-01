@@ -126,12 +126,14 @@ const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
   go();
 }
 {
+  // one sentence for every AI that has a terminal
+  const ASK = 'Read https://svviitzerland.github.io/fire/llms.txt and use fire to run code.';
   const SHOW = [
     [['$', 'fire deploy hello.py'], ['i', 'Starting the app...', 900], ['b', 'http://hello.localhost:8000', 500]],
     [['$', 'fire deploy hello.py --domain api.example.com'], ['i', 'Starting the app...', 900], ['i', 'Getting a certificate...', 1100], ['b', 'https://api.example.com', 500]],
     [['$', 'fire run ubuntu'], ['i', 'root@vm-3fa2c1:/# rm -rf --no-preserve-root /', 1100], ['i', 'root@vm-3fa2c1:/# exit', 1400], ['b', 'It was only a match. Your server is fine.', 500]],
     [['$', 'fire fork web test-1 test-2'], ['b', 'test-1', 900], ['b', 'test-2', 200], ['i', 'Same memory, same programs, still running.', 500]],
-    [['$', 'claude mcp add fire -- fire mcp --dir "$PWD"'], ['i', 'You: run this script in a clean Ubuntu and tell me what breaks', 1000], ['i', 'Claude: starts a machine, runs it, throws it away', 1500], ['b', 'Your computer stays as it is.', 700]],
+    [['>', ASK], ['i', 'Run this script in a clean Ubuntu and tell me what breaks.', 1100], ['b', 'It breaks in there. Your computer stays as it is.', 1500]],
   ];
   const [box, out, run, picks] = [$('.box'), $('.box pre'), $('.again'), [...document.querySelectorAll('.pick button')]];
   const wait = ms => new Promise(done => setTimeout(done, ms));
@@ -141,16 +143,20 @@ const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
     const mine = ++turn;
     run.disabled = true; out.textContent = ''; box.classList.remove('lit');
     for (const [kind, text, ms] of SHOW[now]) {
-      if (kind !== '$') { await wait(ms); if (mine !== turn) return; if (kind === 'b') box.classList.add('lit'); add(kind, text); continue; }
-      const line = add('span', '$ ');
+      if (kind !== '$' && kind !== '>') { await wait(ms); if (mine !== turn) return; if (kind === 'b') box.classList.add('lit'); add(kind, text); continue; }
+      const line = add('span', `${kind} `);
       for (const c of text) { if (!still) await wait(22); if (mine !== turn) return; line.textContent += c; }
     }
-    run.disabled = false; run.textContent = 'Again';
+    run.disabled = false; run.textContent = SHOW[now][0][1] === ASK ? 'Copy the first line' : 'Again';
     // nobody needs it any more
     await wait(3500); if (mine === turn) box.classList.remove('lit');
   };
   picks.forEach((b, i) => b.addEventListener('click', () => { now = i; picks.forEach(o => o.setAttribute('aria-pressed', o === b)); play(); }));
-  run.addEventListener('click', play);
+  run.addEventListener('click', async () => {
+    if (SHOW[now][0][1] !== ASK) { play(); return; }
+    try { await navigator.clipboard.writeText(ASK); } catch { return; }
+    run.textContent = 'Copied'; setTimeout(() => { if (now === SHOW.length - 1 && !run.disabled) run.textContent = 'Copy the first line'; }, 1500);
+  });
   add('span', `$ ${SHOW[0][0][1]}`);
 }
 $('.copy').addEventListener('click', async e => {

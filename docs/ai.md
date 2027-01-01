@@ -2,36 +2,29 @@
 
 Your AI gets machines of its own. It can run code, install things and break them, and your computer stays as it is.
 
-## Connect it
+[Install fire](../README.md#install), then tell your AI this:
 
-[Install fire](../README.md#install), then run one of these in your project folder.
-
-**Claude Code**
-
-```sh
-claude mcp add fire -- fire mcp --dir "$PWD"
+```
+Read https://svviitzerland.github.io/fire/llms.txt and use fire to run code.
 ```
 
-**Codex**
+That works with every AI that has a terminal. To make it last, put the line into the file with your instructions, such as `AGENTS.md`.
 
-```sh
-codex mcp add fire -- fire mcp --dir "$PWD"
-```
+## Without a terminal
 
-**Claude Desktop, Cursor and others** take it in their MCP settings:
+Some apps only take MCP servers. Add this one in their settings:
 
 ```json
 {
   "mcpServers": {
-    "fire": {
-      "command": "/Users/YOU/.local/bin/fire",
-      "args": ["mcp", "--dir", "/Users/YOU/project"]
-    }
+    "fire": { "command": "fire", "args": ["mcp", "--dir", "/path/to/project"] }
   }
 }
 ```
 
-`which fire` shows the path for `command`.
+If the app doesn't find `fire`, write the whole path, which `which fire` shows.
+
+Over MCP, the AI can copy files only from and to the `--dir` folder. With a terminal it can do what your terminal can.
 
 ## Ask it
 
@@ -40,23 +33,7 @@ codex mcp add fire -- fire mcp --dir "$PWD"
 - Start Postgres, load this dump, then fork it and try the migration on the copy
 - Deploy `hello.py` and show me the URL
 
-## What it can do
+## Good to know
 
-| Tool | |
-| --- | --- |
-| `run` | Run a Docker image in a new VM |
-| `exec`, `write_file`, `copy` | Work in a running VM |
-| `list`, `logs` | See the VMs and their output |
-| `fork` | Clone a running VM, with its memory |
-| `stop`, `start`, `remove` | Stop, start again, delete |
-| `deploy`, `functions`, `undeploy` | Put a function online, list, delete |
-
-## What it can reach
-
-- **Files:** only the `--dir` folder can be copied from and to. Without `--dir` it is the folder that fire starts in.
-- **Network:** a VM reaches the internet and your local network.
-- **Your VMs:** the AI can also use and delete the ones you made yourself.
-
-## Let it read about fire
-
-[llms.txt](https://svviitzerland.github.io/fire/llms.txt) has all commands and limits in one short file. Give an AI that link if it should write commands for you.
+- A VM reaches the internet and your local network.
+- The AI can also use and delete VMs that you made yourself.

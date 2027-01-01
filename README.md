@@ -124,15 +124,13 @@ fire fork web test-1 test-2
 
 ## Use it from AI
 
-Give your AI machines of its own, to run and break things in.
+Tell your AI this. It works with every agent that has a terminal:
 
-```sh
-claude mcp add fire -- fire mcp --dir "$PWD"     # Claude Code
-codex mcp add fire -- fire mcp --dir "$PWD"      # Codex
+```
+Read https://svviitzerland.github.io/fire/llms.txt and use fire to run code.
 ```
 
-[Claude Desktop, Cursor and others](docs/ai.md) work too. The AI can copy files only from and to the `--dir`
-folder. For an AI that should only know the commands, there is [llms.txt](https://svviitzerland.github.io/fire/llms.txt).
+For apps without a terminal there is an [MCP server](docs/ai.md#without-a-terminal).
 
 ## Commands
 

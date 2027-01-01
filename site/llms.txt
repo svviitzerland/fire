@@ -4,6 +4,16 @@
 
 fire is new. Run your own code with it, not code of strangers. It runs on one server.
 
+## If you are an AI agent
+
+- Use the commands below in your terminal. `fire --version` shows whether it is installed. Ask the user before you install it.
+- Run code that is unknown or could break something in a VM and not on the user's machine.
+- Always give a command: `fire run IMAGE COMMAND`. Without one, `fire run ubuntu` opens a shell that waits for input.
+- For several steps, keep one VM: `fire run -d --name work ubuntu sleep infinity`, then `fire exec work COMMAND`. Use `sh -c '...'` for pipes.
+- Before a risky step, `fire fork work try-1` and try it in the copy.
+- Delete the VMs that you made: `fire rm work try-1`. Leave the others alone.
+- `--domain` puts something on the internet, so only use it if the user asks.
+
 ## Install
 
 Needs Rust, and Linux with /dev/kvm (x86_64 or arm64), or a Mac with an M3 or newer, macOS 15 or newer and Lima (`brew install lima`).
@@ -57,12 +67,9 @@ Options of deploy: --name, --domain, --port (8000), --max VMs (10), --idle secon
 
 Options of run go before the image: -d, --name, -p HOST:GUEST, -e KEY=VALUE, --copy SRC[:DEST], -w DIR, --cpus (2), -m MiB (512), --disk GiB (10).
 
-## Use from AI
+## MCP
 
-`fire mcp --dir FOLDER` is an MCP server on stdin and stdout. It can copy files only from and to that folder.
-
-    claude mcp add fire -- fire mcp --dir "$PWD"
-    codex mcp add fire -- fire mcp --dir "$PWD"
+For apps without a terminal. `fire mcp --dir FOLDER` is an MCP server on stdin and stdout, which can copy files only from and to that folder.
 
 Tools: run, exec, write_file, copy, list, logs, fork, stop, start, remove, deploy, functions, undeploy.
 
@@ -73,5 +80,5 @@ Private images, Dockerfile builds, shared folders, IPv6, schedules, queues, seve
 ## More
 
 - [README](https://raw.githubusercontent.com/svviitzerland/fire/main/README.md): everything on one page, with limits and how it works
-- [Use from AI](https://raw.githubusercontent.com/svviitzerland/fire/main/docs/ai.md): setup for AI apps
+- [Use from AI](https://raw.githubusercontent.com/svviitzerland/fire/main/docs/ai.md): the sentence to give to an AI, and MCP
 - [nginr](https://svviitzerland.github.io/nginr/llms.txt): the web server that gives functions their domains
