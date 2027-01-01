@@ -203,7 +203,7 @@ dependencies = [
 
 [[package]]
 name = "fire-cli"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -220,7 +220,7 @@ dependencies = [
 
 [[package]]
 name = "fire-init"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "fire-proto",
  "libc",
@@ -229,7 +229,7 @@ dependencies = [
 
 [[package]]
 name = "fire-proto"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "serde",
  "serde_json",
