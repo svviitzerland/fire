@@ -21,6 +21,8 @@ use std::time::{Duration, Instant};
 const MAX_CONNECTIONS: usize = 2000;
 /// VMs of a function that wake up at once. More would take the CPU from those that could answer.
 const MAX_WAKING: u32 = 2;
+/// A VM that is at work is often free again long before a new one is awake.
+const PATIENCE: Duration = Duration::from_millis(10);
 const MAX_HEAD: usize = 64 << 10;
 /// What the host keeps for itself when it starts more VMs.
 const SPARE_MEMORY: u64 = 256 << 20;
@@ -479,6 +481,12 @@ impl Service {
         let deadline = start + Duration::from_secs(self.function.timeout);
         let mut pool = self.pool.lock().unwrap();
         loop {
+            let working = pool.total > pool.waking + pool.idle.len() as u32;
+            let left = PATIENCE.saturating_sub(start.elapsed());
+            if pool.idle.is_empty() && working && !left.is_zero() {
+                pool = self.freed.wait_timeout(pool, left).unwrap().0;
+                continue;
+            }
             let may_wake = pool.total < self.function.max && pool.waking < MAX_WAKING;
             if may_wake && pool.idle.is_empty() && !self.has_room() {
                 drop(pool);
@@ -557,12 +565,12 @@ impl Service {
     }
 
     /// After the first answer of the first VM, the next ones can start with all the memory it needed.
-    fn learn(&self, vm: &Vm) {
+    fn learn(&self, vm: &str) {
         if self.learned.load(Ordering::Relaxed) {
             return;
         }
         let mut first = self.first.lock().unwrap();
-        if let Some((_, asked)) = first.take_if(|(name, _)| *name == vm.name) {
+        if let Some((_, asked)) = first.take_if(|(name, _)| name == vm) {
             self.learned.store(true, Ordering::Relaxed);
             if let Err(error) = memory::learn(&self.function.saved(), &asked) {
                 eprintln!("{}: {error:#}", self.function.name);
@@ -786,11 +794,12 @@ fn call(gateway: &Gateway, name: &str, every: &str) -> Result<u32> {
         }
         String::from_utf8_lossy(&head).split(' ').nth(1).and_then(|status| status.parse().ok()).context("it sent no answer")
     }();
-    if result.is_ok() {
-        service.learn(&vm);
-    }
     drop(turn);
+    let name = vm.name.clone();
     service.release(vm, result.is_ok());
+    if result.is_ok() {
+        service.learn(&name);
+    }
     result
 }
 
@@ -883,11 +892,12 @@ fn handle(gateway: &Gateway, client: &TcpStream) -> Result<()> {
         }
     };
     let result = forward(&vm, &service.function, client, &target.head, &body);
-    if matches!(result, Ok(true)) {
-        service.learn(&vm);
-    }
     drop(turn);
+    let name = vm.name.clone();
     service.release(vm, matches!(result, Ok(true)));
+    if matches!(result, Ok(true)) {
+        service.learn(&name);
+    }
     match result {
         Ok(true) => Ok(()),
         Ok(false) => answer(client, "504 Gateway Timeout", "the function took too long or sent no answer"),
