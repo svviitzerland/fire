@@ -27,8 +27,8 @@ jobs:
           persist-credentials: false
       # Browsers keep files for ten minutes. A new name for each version, so that no page meets an old script.
       - run: |
-          sed -i -E "s#(href|src)=\"\./(style\.css|fire\.js|logo\.svg|favicon\.svg)\"#\1=\"./\2?v=${GITHUB_SHA::8}\"#g" site/index.html
-          test "$(grep -c "?v=${GITHUB_SHA::8}" site/index.html)" -ge 4
+          sed -i -E "s#(href|src)=\"\./(style\.css|docs\.css|fire\.js|docs\.js|logo\.svg|favicon\.svg)\"#\1=\"./\2?v=${GITHUB_SHA::8}\"#g" site/index.html site/docs.html
+          for page in index docs; do test "$(grep -o "?v=${GITHUB_SHA::8}" site/$page.html | wc -l)" -ge 4; done
       - uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
       - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
         with:

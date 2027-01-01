@@ -28,12 +28,17 @@ This installs `/usr/local/bin/fire` and may ask for a password. `FIRE_INSTALL_DI
     fire deploy ./my-app                                   # folder with package.json, main.py, app.py, server.py or index.html
     fire deploy --port 80 nginrhq/nginr                    # Docker image
     fire deploy hello.py --domain api.example.com          # HTTPS at your domain, only on a Linux server
+    fire deploy report.py --every 1h                       # also runs by itself. 10m, 2h, 1d, or cron: "0 3 * * *"
+    fire rollback hello                                    # back to the version before the last deploy
     fire functions                                         # list with URLs
     fire logs hello
     fire undeploy hello
 
-Options of deploy: --name, --domain, --port (8000), --max VMs (10), --idle seconds until an unused VM is deleted (60), --timeout seconds for a request (30), -e KEY=VALUE, -m MiB (512), --cpus (2).
+Options of deploy: --name, --domain, --port (8000), --every, --max VMs (10), --min VMs that always run (0), --idle seconds until an unused VM is deleted (60), --timeout seconds for a request (30), -e KEY=VALUE, --env-file FILE, -m MiB (512), --cpus (2), --lan, --offline.
 
+- A VM reaches the internet, but not this machine, its local network or other VMs. Use `--lan` for a database there, with the address of the machine instead of localhost. `--offline` cuts the function off, after its packages are installed.
+- `--every` sends `POST /` with the header `x-fire-schedule`.
+- Options other than the domain are not kept. Give all of them again with each deploy.
 - `deploy` prints the URL, such as http://hello.localhost:8000. Deploying the same name again updates it without dropping requests.
 - A server in a folder or image has to listen on all addresses at the port in $PORT.
 - A Python folder installs requirements.txt, a Node folder runs `npm start`.
@@ -45,7 +50,7 @@ Options of deploy: --name, --domain, --port (8000), --max VMs (10), --idle secon
       export const handler = async (event) => ({ hello: event.query.name ?? "world" })
 
 - Each VM handles one request at a time. Files written in a function are lost when its VM stops.
-- All copies start from one saved VM, with the same keys and random seeds. Do not open database connections before the first request.
+- All copies start from one saved VM, with the same memory. Node.js and Python get new random numbers in each copy. Do not open database connections before the first request.
 - `--domain` needs a domain that points at the server, and free ports 80 and 443 or an nginr that runs there. nginr gets the certificate.
 
 ## Virtual machines
@@ -65,20 +70,23 @@ Options of deploy: --name, --domain, --port (8000), --max VMs (10), --idle secon
     fire rm web
     fire images | fire pull IMAGE | fire rmi IMAGE
 
-Options of run go before the image: -d, --name, -p HOST:GUEST, -e KEY=VALUE, --copy SRC[:DEST], -w DIR, --cpus (2), -m MiB (512), --disk GiB (10).
+Options of run go before the image: -d, --name, -p HOST:GUEST, -e KEY=VALUE, --copy SRC[:DEST], -w DIR, --cpus (2), -m MiB (512), --disk GiB (10), --env-file FILE, --lan, --offline.
+
+Use `--offline` for code that you do not trust. Private images: `fire login ghcr.io -u NAME`, which reads the token from stdin.
 
 ## MCP
 
 For apps without a terminal. `fire mcp --dir FOLDER` is an MCP server on stdin and stdout, which can copy files only from and to that folder.
 
-Tools: run, exec, write_file, copy, list, logs, fork, stop, start, remove, deploy, functions, undeploy.
+Tools: run, exec, write_file, copy, list, logs, fork, stop, start, remove, deploy, rollback, functions, undeploy.
 
 ## Not there (yet)
 
-Private images, Dockerfile builds, shared folders, IPv6, schedules, queues, several servers, the event formats of AWS Lambda.
+Dockerfile builds, shared folders, IPv6, queues, several servers, the event formats of AWS Lambda.
 
 ## More
 
+- [Guide](https://svviitzerland.github.io/fire/docs.html): everything explained for people
 - [README](https://raw.githubusercontent.com/svviitzerland/fire/main/README.md): everything on one page, with limits and how it works
 - [Use from AI](https://raw.githubusercontent.com/svviitzerland/fire/main/docs/ai.md): the sentence to give to an AI, and MCP
 - [nginr](https://svviitzerland.github.io/nginr/llms.txt): the web server that gives functions their domains

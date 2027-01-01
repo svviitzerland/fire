@@ -88,6 +88,12 @@ fn host(site: &Value) -> Option<&str> {
     Some(address.split_once("://").map_or(address, |(_, rest)| rest))
 }
 
+/// The name of the program that has a port.
+fn user_of(port: u16) -> Option<String> {
+    let text = tool("ss", &["-Htanp", &format!("sport = :{port}")]).ok()?;
+    Some(text.split_once("((\"")?.1.split_once('"')?.0.to_owned())
+}
+
 /// Uses the nginr of this machine, or the one of fire.
 fn start() -> Result<()> {
     let program = setup::nginr();
@@ -107,7 +113,8 @@ fn start() -> Result<()> {
     if ours.is_none() {
         for port in [80, 443] {
             TcpListener::bind(("0.0.0.0", port)).with_context(|| {
-                format!("HTTPS needs port {port}, which another program uses. Stop it, or let it pass requests on to fire and leave out --domain")
+                let who = user_of(port).unwrap_or("another program".into());
+                format!("HTTPS needs port {port}, which {who} uses. Stop it, or let it pass requests on to fire and leave out --domain")
             })?;
         }
     }

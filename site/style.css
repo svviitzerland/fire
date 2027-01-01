@@ -13,6 +13,7 @@ button { font: inherit; color: inherit; border: 0; cursor: pointer; }
 .night > :not(canvas) { position: relative; z-index: 1; pointer-events: none; } .night a, .night button { pointer-events: auto; }
 .night canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: pan-y; }
 header { display: flex; justify-content: space-between; align-items: center; padding: 22px var(--side) 0; }
+header nav { display: flex; gap: 22px; }
 .name { display: flex; align-items: center; gap: 10px; font: 400 26px/1 var(--show); } .name img { border: 2px solid var(--paper); border-radius: 10px; }
 h1 { padding: clamp(18px, 4vh, 44px) var(--side) 0; font-size: min(16.4vw, 25vh, 15rem); line-height: 0.94; margin-left: -0.03em; }
 .by { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 28px; padding: 22px var(--side) 0; font-size: clamp(17px, 1.5vw, 21px); }

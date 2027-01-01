@@ -40,6 +40,8 @@ curl -fsSL https://raw.githubusercontent.com/svviitzerland/fire/main/install.sh 
 Works on Linux with `/dev/kvm`, and on Macs with an M3 or newer (macOS 15+). A Mac also needs
 [Lima](https://lima-vm.io) (`brew install lima`).
 
+New here? The [guide](https://svviitzerland.github.io/fire/docs.html) explains everything on one page.
+
 To build it yourself, get [Rust](https://rustup.rs) and run `./build.sh install`.
 
 ## Functions
@@ -49,7 +51,10 @@ fire deploy hello.py                     # a file with a handler, in Python or J
 fire deploy ./my-app                     # a project: package.json, app.py with requirements.txt, or index.html
 fire deploy --port 80 nginrhq/nginr      # any Docker image
 fire functions                           # what is online, and where
+fire deploy report.py --every 1h         # also runs by itself. Or like cron: --every "0 3 * * *"
+fire deploy api.py --env-file .env       # with passwords and settings
 fire logs hello
+fire rollback hello                      # back to the version before
 fire undeploy hello
 ```
 
@@ -57,21 +62,22 @@ fire undeploy hello
 - **A project's server** has to listen on `$PORT`.
 - **Handlers** get `method`, `path`, `query`, `headers` and `body`. They return text, JSON, or what Lambda
   uses: `{"statusCode": 200, "headers": {}, "body": ""}`. Lambda's own event formats aren't supported.
-- **Settings:** `--domain`, `--max` VMs (10), `--idle` seconds until an unused VM goes (60), `--timeout` seconds (30),
-  and `--name`, `-e`, `-m`, `--cpus` as for `run`.
+- **Settings:** `--domain`, `--max` VMs (10), `--min` VMs that always run (0), `--idle` seconds until an unused VM
+  goes (60), `--timeout` seconds (30), and `--name`, `-e`, `-m`, `--cpus` as for `run`.
 
 Each VM handles one request at a time, like on Lambda. `deploy` starts your app once and saves the running
-VM; a cold start wakes up a copy of it. Measured on an M5 Mac, which runs VMs inside a VM:
+VM; a cold start wakes up a copy of it.
 
-| | |
-| --- | --- |
-| Deploy `hello.py` | 5 s |
-| First request, from zero | 0.5 s |
-| Next requests | 15 to 35 ms |
-| 20 callers at once | 76 requests/s, or 217 with `--max 3` |
+Measured on January 1, 2027, with a Python handler:
 
-If your function mostly computes, a `--max` below the number of CPU cores is faster. If it mostly waits for
-other services, go higher.
+| | Small server (AWS c8i-flex.large, 2 CPUs) | M5 Mac (VMs inside a VM) |
+| --- | --- | --- |
+| First request, from zero | 59 ms | 0.33 s |
+| Next requests | 2 ms | 3 ms |
+| 20 callers at once | 344 requests/s | 745 requests/s |
+
+On that server, `fire run` starts a new VM, prints a line of Python and cleans up in 198 ms. `docker run` takes
+228 ms, microsandbox 648 ms and smolvm 1585 ms. [More about the numbers](https://svviitzerland.github.io/fire/docs.html#speed)
 
 ### Your own domain
 
@@ -87,6 +93,7 @@ nginr that runs on your server, or downloads one and runs it for you. Deploying 
 `undeploy` takes it away.
 
 - **A login, a rate limit or a firewall:** add it in the web interface of your nginr. fire leaves that alone.
+- **Behind Cloudflare's proxy,** the address of the visitor is in the header `cf-connecting-ip`.
 - **Without HTTPS:** `fire serve --listen 0.0.0.0:80` puts every function at `http://NAME.example.com`, if
   `*.example.com` points at the server. `/NAME/` on any other name works too.
 
@@ -145,12 +152,14 @@ For apps without a terminal there is an [MCP server](docs/ai.md#without-a-termin
 | `fork VM [NAME...]` | Clone a running VM |
 | `stop`, `start`, `rm` | Stop, start again, delete |
 | `deploy SOURCE`, `functions`, `undeploy` | Put a function online, list, delete |
+| `rollback NAME` | Back to the version before the last deploy |
 | `serve` | Set the address of the functions |
 | `images`, `pull`, `rmi` | List, download, delete images |
+| `login REGISTRY -u NAME`, `logout` | Use private images |
 | `mcp` | Let an AI app use fire |
 
 `run` takes `-d`, `--name`, `-p HOST:GUEST`, `-e KEY=VALUE`, `--copy SRC[:DEST]`, `-w DIR`, `--cpus` (2),
-`-m` MiB (512) and `--disk` GiB (10). They go before the image.
+`-m` MiB (512), `--disk` GiB (10), `--env-file FILE`, `--lan` and `--offline`. They go before the image.
 
 ## How it works
 
@@ -161,23 +170,27 @@ Linux:  fire ──────────────────────�
 
 - **Images** become read-only ext4 disks that VMs share. Each VM writes to a disk of its own.
 - **The "OS"** is the official Firecracker kernel, a tiny init written in Rust, and the files of the image.
-- **Every VM** has its own network, and its Firecracker process runs as its own unprivileged user. VMs
-  can't reach each other, but they can reach the internet and your local network.
+- **Starting fast:** the first VM of an image boots and is saved. The others wake up from that. fire also remembers
+  which memory a function needs to answer, and hands it over at once.
+- **Every VM** has its own network. It reaches the internet, but not your server, your local network or other VMs.
+  `--lan` lets it in, for example to a database on the same server. `--offline` cuts it off from everything.
+- **Every Firecracker process** runs as its own unprivileged user, can only open its own files (Landlock), and has a
+  limit for memory and processes (cgroup).
 
 ## Limits
 
-**fire is new. Run your own code on it, but don't rent it out to strangers yet.** Before that, it needs
-Firecracker's jailer, cgroup limits, and a security review.
+**fire is new. Run your own code on it, but don't rent it out to strangers yet.** Nobody outside has reviewed its
+security.
 
 - **One server.** Functions aren't spread over several machines.
-- **Saved memory is shared.** Copies of a function, and forks, start with the same keys, tokens and random
-  seeds. Python's `random` gives every copy the same numbers; `secrets` doesn't. Don't open database
-  connections before the first request, because they don't survive the save.
-- **A VM can reach your local network**, not only the internet.
+- **Saved memory is shared.** Copies of a function start with the same memory. Node.js and Python get new random
+  numbers in each copy. Programs in other languages that make their own, and programs in a `fork`, can repeat them.
+  Don't open database connections before the first request, because they don't survive the save.
 - **Host folders are copied, not mounted.** Firecracker can't share folders.
 - **A fork** ends the `exec` sessions and port connections that are open at that moment, and works only for
   VMs started with `-d`.
-- **Not yet:** private images, Dockerfile builds, IPv6, schedules, and queues.
+- **On a Mac,** functions have at most as many VMs as the Linux VM has CPUs. With more, all of them get very slow.
+- **Not yet:** Dockerfile builds, IPv6, queues, and disks that stay for functions.
 
 ## Test
 

@@ -35,5 +35,5 @@ Over MCP, the AI can copy files only from and to the `--dir` folder. With a term
 
 ## Good to know
 
-- A VM reaches the internet and your local network.
+- A VM reaches the internet, but not your computer or your local network. `--offline` takes away the internet too.
 - The AI can also use and delete VMs that you made yourself.
