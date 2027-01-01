@@ -183,7 +183,6 @@ Firecracker's jailer, cgroup limits, and a security review.
 - **A fork** ends the `exec` sessions and port connections that are open at that moment, and works only for
   VMs started with `-d`.
 - **Not yet:** private images, Dockerfile builds, IPv6, schedules, and queues.
-- **x86_64** compiles, but hasn't run on a real machine yet.
 
 ## Test
 
@@ -191,6 +190,8 @@ Firecracker's jailer, cgroup limits, and a security review.
 test/e2e.sh              # everything, with real VMs
 test/e2e.sh forks mcp    # some of it
 ```
+
+GitHub runs all of it on x86_64 for every change. On arm64 it runs on a Mac.
 
 ## License
 
