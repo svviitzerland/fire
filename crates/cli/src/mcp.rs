@@ -37,6 +37,7 @@ fn tools() -> Value {
         tool("run", "Run a Docker image in a new VM. Returns the output and deletes the VM, unless it runs in the background.", json!({
             "image": text("Docker image, such as python:3.13-slim"),
             "command": list("Program and arguments, such as [\"python\", \"-c\", \"print(1)\"]. Default: the image's own command"),
+            "offline": { "type": "boolean", "description": "No network at all, for code that you don't trust" },
             "background": { "type": "boolean", "description": "Keep the VM and return its name. It stops when the command ends" },
             "name": text("Name of the VM. Lowercase letters, digits and dashes"),
             "ports": list("Ports to open on the user's machine, as HOST:GUEST"),
@@ -69,10 +70,12 @@ fn tools() -> Value {
             "source": text("File, directory, or Docker image"),
             "name": text("Name of the function. Default: the name of the source"),
             "port": number("Port that the app listens on. Default 8000"),
+            "every": text("Also call it by itself: 10m, 2h, 1d, or five fields like cron"),
             "domain": text("Put it on the internet at this domain with HTTPS. Only if the user asks for it"),
             "env": list("Environment variables, as KEY=VALUE"),
             "timeout": number("Seconds until the deploy is stopped. Default 120"),
         }), &["source"]),
+        tool("rollback", "Go back to the version of a function before its last deploy.", json!({ "name": text("Name of the function") }), &["name"]),
         tool("functions", "List deployed functions with their URLs.", json!({}), &[]),
         tool("undeploy", "Delete a function.", json!({ "name": text("Name of the function") }), &["name"]),
         tool("remove", "Delete a VM and its disk.", json!({ "name": vm }), &["name"]),
@@ -148,8 +151,10 @@ fn arguments(dir: &Path, tool: &str, input: &Value) -> Result<Vec<String>> {
     Ok(match tool {
         "run" => {
             let mut args = words(&["run"]);
-            if input["background"] == true {
-                args.push("--detach".into());
+            for (key, flag) in [("background", "--detach"), ("offline", "--offline")] {
+                if input[key] == true {
+                    args.push(flag.into());
+                }
             }
             for (key, flag) in [("name", "name"), ("cpus", "cpus"), ("memory", "memory")] {
                 match &input[key] {
@@ -193,6 +198,7 @@ fn arguments(dir: &Path, tool: &str, input: &Value) -> Result<Vec<String>> {
             let mut args = words(&["deploy"]);
             args.extend(text("name").map(|name| format!("--name={name}")));
             args.extend(input["port"].as_u64().map(|port| format!("--port={port}")));
+            args.extend(text("every").map(|every| format!("--every={every}")));
             args.extend(text("domain").map(|domain| format!("--domain={domain}")));
             args.extend(list("env").iter().map(|pair| format!("--env={pair}")));
             let source = text("source")?;
@@ -202,6 +208,7 @@ fn arguments(dir: &Path, tool: &str, input: &Value) -> Result<Vec<String>> {
         }
         "functions" => words(&["functions"]),
         "undeploy" => words(&["undeploy", "--", &text("name")?]),
+        "rollback" => words(&["rollback", "--", &text("name")?]),
         "list" => words(&["ps"]),
         "logs" | "stop" | "start" => words(&[tool, "--", &text("name")?]),
         "remove" => words(&["rm", "--", &text("name")?]),

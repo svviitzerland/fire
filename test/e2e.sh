@@ -23,6 +23,8 @@ basics() {
   f run alpine sh -c 'exit 7'; check "exit code" 7 $?
   check "stdin" "3" "$(printf 'a\nb\nc\n' | "$fire" run alpine wc -l)"
   check "stderr is separate" "" "$("$fire" run alpine sh -c 'echo x >&2' </dev/null 2>/dev/null)"
+  printf '# note\nA="1 2"\nexport B=two\n' >"$work/.env"
+  check "a file with variables" "1 2 two x" "$(f run --env-file "$work/.env" -e C=x alpine sh -c 'echo $A $B $C')"
   has "missing command" "nope" "$(f run alpine nope)"
   has "missing image" "doesn't exist" "$(f run alpine:no-such-tag true)"
   check "env and quotes" "a 'b' \$c" "$(f run -e "X=a 'b' \$c" alpine sh -c 'echo "$X"')"
@@ -34,6 +36,19 @@ basics() {
 images() {
   has "python, with a copied directory" "42 /app" "$(mkdir "$work/py"; echo 'import os; print(6*7, os.getcwd())' >"$work/py/a.py"; f run --copy "$work/py" python:3.13-slim python a.py)"
   has "debian apt metadata" "Debian" "$(f run debian:stable-slim sh -c '. /etc/os-release; echo $NAME')"
+  # A registry that wants a password, and has what Docker Hub has.
+  echo 'fire:$2y$05$Xo..qan78FopffYzt/ymhuY.fZUSrIPaCSxaF8DXiyvC4QX7D3pAy' >"$work/passwords"
+  f run -d --name $id-hub -p 18434:5000 --copy "$work/passwords:/passwords" -e REGISTRY_PROXY_REMOTEURL=https://registry-1.docker.io \
+    -e REGISTRY_AUTH=htpasswd -e REGISTRY_AUTH_HTPASSWD_REALM=fire -e REGISTRY_AUTH_HTPASSWD_PATH=/passwords registry:2 >/dev/null
+  for i in $(seq 30); do f logs $id-hub | grep -q "listening on" && break; sleep 1; done; sleep 1
+  private=localhost:18434/library/busybox
+  has "a private image" "fire login localhost:18434" "$(f run $private true)"
+  has "a wrong password" "401" "$(echo wrong | "$fire" login localhost:18434 -u fire 2>&1)"
+  has "the right one" "Logged in" "$(echo match | "$fire" login localhost:18434 -u fire 2>&1)"
+  check "then the image works" "in" "$(f run $private echo in | tail -1)"
+  f logout localhost:18434 >/dev/null; f rmi $private >/dev/null
+  has "logged out" "fire login" "$(f run $private true)"
+  f rm $id-hub >/dev/null
   check "user of the image" "11211" "$(f run memcached:alpine id -u | tail -1)"
   check "setuid bits survive" "-rwsr-xr-x" "$(f run debian:stable-slim sh -c 'stat -c %A /usr/bin/passwd')"
 }
@@ -57,6 +72,9 @@ network() {
   ask() { f run "$@" alpine sh -c "wget -T 4 -qO /dev/null http://$address:18433 && echo open || echo closed" | tail -1; }
   check "no way to this machine" "closed" "$(ask)"
   check "unless it is allowed" "open" "$(ask --lan)"
+  check "--offline reaches nothing" "closed" "$(f run --offline alpine sh -c 'wget -T 4 -qO /dev/null http://1.1.1.1 && echo open || echo closed' | tail -1)"
+  f run -d --offline --name $id-off -p 18435:80 nginrhq/nginr >/dev/null; sleep 2
+  has "but its ports work" "nginr is running" "$(curl -s -m 5 http://127.0.0.1:18435)"; f rm $id-off >/dev/null
   check "no way to the metadata of a cloud" "closed" "$(f run --lan alpine sh -c 'nc -w 3 169.254.169.254 80 </dev/null && echo open || echo closed')"
   kill $server 2>/dev/null
 }
@@ -193,10 +211,25 @@ JS
     rolls=$(for i in 1 2 3; do curl -s -m 20 $base/$id-$kind | tr ' ' '\n'; echo; sleep 4; done | grep .)
     check "copies of $kind have their own random numbers" "$(wc -l <<<"$rolls" | tr -d ' ')" "$(sort -u <<<"$rolls" | wc -l | tr -d ' ')"
   done
+  printf 'import requests\ndef application(e, s): s("200 OK", []); return [requests.__version__.encode()]\nfrom wsgiref.simple_server import make_server\nmake_server("", 8000, application).serve_forever()\n' >"$work/npm/app.py"
+  mkdir "$work/pip"; mv "$work/npm/app.py" "$work/pip"; echo requests==2.32.3 >"$work/pip/requirements.txt"
+  f deploy --name $id-pip --offline "$work/pip" >/dev/null; check "--offline installs packages first" "2.32.3" "$(curl -s -m 20 $base/$id-pip)"
+  echo 'def handler(event): print("called by", event["headers"].get("x-fire-schedule")); return "v1"' >"$work/tick.py"
+  f deploy --name $id-tick --every 1m "$work/tick.py" >/dev/null
+  curl -s -o /dev/null -m 20 -H 'X-Fire-Schedule: fake' $base/$id-tick
+  has "--every is in the list" " 1m " "$(f functions | grep $id-tick)"
+  has "a wrong --every" "isn't a time" "$(f deploy --name $id-tick --every soon "$work/tick.py")"
+  for i in $(seq 75); do f logs $id-tick | grep -q "called by 1m" && break; sleep 1; done
+  has "--every calls it" "called by 1m" "$(f logs $id-tick)"
+  check "nobody else can pretend to" "0" "$(f logs $id-tick | grep -c fake)"
+  sed -i.old s/v1/v2/ "$work/tick.py"; f deploy --name $id-tick "$work/tick.py" >/dev/null
+  check "a new version" "v2" "$(curl -s -m 20 $base/$id-tick)"
+  f rollback $id-tick >/dev/null; check "rollback" "v1" "$(curl -s -m 20 $base/$id-tick)"
+  f rollback $id-tick >/dev/null; check "and back" "v2" "$(curl -s -m 20 $base/$id-tick)"
   f deploy --name $id-dice-py --min 1 --idle 1 "$work/dice.py" >/dev/null; sleep 5
   has "--min keeps a VM" "1/10" "$(f functions | grep $id-dice-py)"
   check "no process is left over" "0" "$(linux ps -eo stat,comm </dev/null | grep -c '^Z.*firecracker')"
-  ids="$id-echo-py $id-echo-mjs $id-npm $id-site $id-dice-py $id-dice-mjs $id-dice"
+  ids="$id-pip $id-tick $id-echo-py $id-echo-mjs $id-npm $id-site $id-dice-py $id-dice-mjs $id-dice"
   f serve --stop; has "stopping deletes the VMs" "0/10" "$(f functions | grep $id-echo-py)"
   f undeploy $ids >/dev/null
   f undeploy $id-fn >/dev/null; check "undeploy" "" "$(f functions | grep $id-fn)"
@@ -234,7 +267,7 @@ def has(what, part, got, error=False):
 vm = os.environ["id"] + "-mcp"
 assert ask("initialize", protocolVersion="2025-06-18")["serverInfo"]["name"] == "fire"
 p.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
-assert len(ask("tools/list")["tools"]) == 13
+assert len(ask("tools/list")["tools"]) == 14
 has("run", "49", tool("run", image="python:3.13-slim", command=["python", "-c", "print(7*7)"]))
 has("failure", "[exit code 4]", tool("run", image="alpine", command=["sh", "-c", "exit 4"]), True)
 has("background", vm, tool("run", image="alpine", command=["sleep", "1000"], background=True, name=vm))

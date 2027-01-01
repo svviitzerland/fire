@@ -70,6 +70,8 @@ pub struct Vm {
     /// Whether it may reach this machine and its private network.
     #[serde(default)]
     pub lan: bool,
+    #[serde(default)]
+    pub offline: bool,
 }
 
 fn vms() -> PathBuf {
@@ -167,6 +169,7 @@ impl Vm {
             detached: false,
             function: None,
             lan: false,
+            offline: false,
         };
         fill(&mut vm);
         // What an interrupted fire may have left.
@@ -261,9 +264,23 @@ impl Vm {
         });
         fs::write(self.dir().join("config.json"), serde_json::to_vec(&config)?)?;
         let _turn = boot_turn()?;
-        net::up(self.index, self.uid(), self.lan)?;
+        self.network()?;
         self.launch(&["--config-file", "../config.json"])?;
         self.ready()
+    }
+
+    pub fn offline(mut self, offline: bool) -> Vm {
+        self.offline = offline;
+        self
+    }
+
+    fn network(&self) -> Result<()> {
+        let reach = match (self.offline, self.lan) {
+            (true, _) => net::Reach::Nothing,
+            (_, true) => net::Reach::Everything,
+            _ => net::Reach::Internet,
+        };
+        net::up(self.index, self.uid(), reach)
     }
 
     /// Starts from the snapshot in the jail. With `fast`, fire hands it the memory it is going to need.
@@ -418,7 +435,7 @@ pub fn fork(source: &Vm, names: Vec<String>) -> Result<Vec<String>> {
     let targets: Vec<PathBuf> = clones.iter().map(|clone| clone.vm.jail()).collect();
     save(source, &targets)?;
     for clone in &clones {
-        net::up(clone.vm.index, clone.vm.uid(), clone.vm.lan)?;
+        clone.vm.network()?;
         clone.vm.wake(None)?;
     }
     Ok(clones.into_iter().map(|clone| clone.keep()).collect())
@@ -436,7 +453,7 @@ pub fn save(source: &Vm, targets: &[PathBuf]) -> Result<()> {
 /// Creates a VM from files that `save` wrote.
 /// Returns the pages it asks for, if fire gives it its memory.
 pub fn wake_from(saved: &Path, name: String, template: &Vm, function: &str) -> Result<(Vm, Option<memory::Asked>)> {
-    let network = if template.lan { None } else { READY.lock().unwrap().pop() };
+    let network = if template.lan || template.offline { None } else { READY.lock().unwrap().pop() };
     TAKEN.notify_one();
     let vm = Vm::create_on(network, Some(name), |vm| {
         *vm = Vm { name: vm.name.clone(), index: vm.index, function: Some(function.into()), ..template.clone() };
@@ -447,7 +464,7 @@ pub fn wake_from(saved: &Path, name: String, template: &Vm, function: &str) -> R
     }
     copy_disk(&saved.join("disk.ext4"), &vm.jail().join("disk.ext4")).context("could not copy the disk")?;
     if network.is_none() {
-        net::up(vm.index, vm.uid(), vm.lan)?;
+        vm.network()?;
     }
     let asked = vm.wake(Some(saved))?;
     guard.keep();
@@ -502,7 +519,7 @@ fn prepare_network() -> Result<()> {
         fs::write(ready_network(index), "")?;
         index
     };
-    if let Err(error) = net::up(index, 640_000 + index, false) {
+    if let Err(error) = net::up(index, 640_000 + index, net::Reach::Internet) {
         drop_network(index);
         return Err(error);
     }

@@ -89,7 +89,16 @@ COMMIT
     Ok(())
 }
 
-pub fn up(index: u32, uid: u32, lan: bool) -> Result<()> {
+/// What a VM may reach.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Reach {
+    Nothing,
+    Internet,
+    Everything,
+}
+
+pub fn up(index: u32, uid: u32, reach: Reach) -> Result<()> {
+    let lan = reach == Reach::Everything;
     down(index);
     firewall()?;
     let (ns, host, guest) = (namespace(index), address(index, 1, lan), address(index, 2, lan));
@@ -106,7 +115,10 @@ route add default via {host}
     );
     feed("ip", &["-n", &ns, "-batch", "-"], &inside)?;
     let mut rules = String::from("*nat\n-A POSTROUTING -o up0 -j MASQUERADE\nCOMMIT\n");
-    if !lan {
+    if reach == Reach::Nothing {
+        rules += "*filter\n-A FORWARD -i tap0 -j REJECT\nCOMMIT\n";
+    }
+    if reach == Reach::Internet {
         // Here and not among the rules of the machine, so that they go together with the VM.
         rules += "*filter\n";
         for server in dns() {

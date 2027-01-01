@@ -4,12 +4,12 @@
 //! it. Like on AWS Lambda, a VM handles one request at a time, and is used again for the next one.
 
 use super::vm::{self, Vm};
-use super::{client, domain, memory, random, table, work::{self, Turn}, Plan, ROOT};
+use super::{client, domain, memory, random, schedule, table, work::{self, Turn}, Plan, ROOT};
 use crate::cli::Deploy;
 use anyhow::{bail, ensure, Context, Result};
 use fire_proto::Action;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -38,6 +38,11 @@ pub struct Function {
     timeout: u64,
     #[serde(default)]
     domain: Option<String>,
+    #[serde(default)]
+    every: Option<String>,
+    /// The version before this one, which `rollback` brings back.
+    #[serde(default)]
+    previous: Option<String>,
     pub vm: Vm,
 }
 
@@ -49,6 +54,28 @@ impl Function {
     /// Each version has its own directory, and `NAME.json` says which one counts.
     fn saved(&self) -> PathBuf {
         root().join(format!("{}.{}", self.name, self.version))
+    }
+
+    /// The version before this one. Its directory holds everything about it.
+    fn before(&self) -> Option<Function> {
+        let saved = root().join(format!("{}.{}", self.name, self.previous.as_ref()?));
+        serde_json::from_slice(&fs::read(saved.join("function.json")).ok()?).ok()
+    }
+
+    /// Writes a description into the directory of its version. It can hold secrets from -e.
+    fn describe(&self) -> Result<PathBuf> {
+        let path = self.saved().join("function.json");
+        let _ = fs::remove_file(&path);
+        let mut out = fs::OpenOptions::new();
+        std::os::unix::fs::OpenOptionsExt::mode(out.write(true).create_new(true), 0o600)
+            .open(&path)?
+            .write_all(&serde_json::to_vec_pretty(self)?)?;
+        Ok(path)
+    }
+
+    /// Makes this version the one that answers.
+    fn publish(&self) -> Result<()> {
+        Ok(fs::rename(self.describe()?, root().join(format!("{}.json", self.name)))?)
     }
 
     fn url(&self, gateway: SocketAddr) -> String {
@@ -71,6 +98,12 @@ impl Function {
             files.filter_map(|name| Function::load(name.strip_suffix(".json")?).ok()).collect();
         all.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(all)
+    }
+
+    /// The function that needs this disk, now or after a rollback.
+    pub fn using(disk: &Path) -> Result<Option<String>> {
+        let uses = |function: &Function| function.vm.base == disk || function.before().is_some_and(|old| old.vm.base == disk);
+        Ok(Function::all()?.into_iter().find(uses).map(|function| function.name))
     }
 }
 
@@ -107,6 +140,8 @@ fn add_hooks(env: &mut Vec<String>) {
 }
 
 const REHEARSAL: &str = "X-Fire-Rehearsal";
+/// Only requests that fire makes by itself have this.
+const SCHEDULE: &str = "X-Fire-Schedule";
 
 /// Wakes up the function once, which shows that it can, and which memory that takes.
 fn rehearse(function: &Function) -> Result<()> {
@@ -174,6 +209,9 @@ pub fn deploy(options: Deploy) -> Result<()> {
 }
 
 fn try_deploy(mut options: Deploy) -> Result<()> {
+    if let Some(every) = &options.every {
+        schedule::check(every)?;
+    }
     ensure!(options.min <= options.max, "--min can't be more than --max, which is {}", options.max);
     let path = Path::new(&options.source);
     let path = if path.exists() { Some(path.canonicalize()?) } else { None };
@@ -209,6 +247,8 @@ fn try_deploy(mut options: Deploy) -> Result<()> {
     options.spec.env.insert(0, format!("PORT={}", options.port));
 
     let version = random(4)?;
+    // Only its copies are cut off. Installing packages needs a network.
+    let offline = std::mem::take(&mut options.spec.offline);
     let mut plan = Plan::new(options.spec, image, options.args)?;
     add_hooks(&mut plan.defaults.env);
     let guard = plan.boot(Some(format!("{name}-{version}")), vec![], true)?;
@@ -243,28 +283,26 @@ fn try_deploy(mut options: Deploy) -> Result<()> {
         idle: options.idle,
         timeout: options.timeout,
         domain,
-        vm: vm.clone(),
+        every: options.every,
+        previous: old.as_ref().map(|old| old.version.clone()),
+        vm: vm.clone().offline(offline),
     };
     let saved = function.saved();
     fs::create_dir(&saved)?;
     let result = vm::save(vm, std::slice::from_ref(&saved)).and_then(|_| {
         vm::punch_holes(&saved.join("memory"))?;
         rehearse(&function)?;
-        let file = root().join(format!("{}.json", function.name));
-        let new = saved.join("function.json");
-        // It can hold secrets from -e.
-        let mut out = fs::OpenOptions::new();
-        std::os::unix::fs::OpenOptionsExt::mode(out.write(true).create_new(true), 0o600)
-            .open(&new)?
-            .write_all(&serde_json::to_vec_pretty(&function)?)?;
-        Ok(fs::rename(new, file)?)
+        if let Some(old) = &old {
+            old.describe()?;
+        }
+        function.publish()
     });
     if result.is_err() {
         let _ = fs::remove_dir_all(&saved);
     }
     result?;
-    if let Some(old) = old {
-        let _ = fs::remove_dir_all(old.saved());
+    if let Some(older) = old.and_then(|old| old.before()) {
+        let _ = fs::remove_dir_all(older.saved());
     }
     if gateway_address().is_none() || is_outdated() {
         start_service(None)?;
@@ -361,10 +399,23 @@ pub fn stop_service() -> Result<()> {
     Ok(())
 }
 
+pub fn rollback(name: &str) -> Result<()> {
+    let now = Function::load(name)?;
+    let before = now.before().with_context(|| format!("{name} has no earlier version"))?;
+    now.describe()?;
+    // The domain belongs to the name, not to a version.
+    Function { domain: now.domain.clone(), previous: Some(now.version.clone()), ..before }.publish()?;
+    println!("{}", now.url(gateway_address().unwrap_or(DEFAULT)));
+    Ok(())
+}
+
 pub fn undeploy(names: &[String]) -> Result<()> {
     for name in names {
         let function = Function::load(name)?;
         fs::remove_file(root().join(format!("{name}.json")))?;
+        if let Some(before) = function.before() {
+            let _ = fs::remove_dir_all(before.saved());
+        }
         fs::remove_dir_all(function.saved())?;
         let _ = fs::remove_file(log_path(name));
         if let Some(domain) = &function.domain {
@@ -381,9 +432,9 @@ pub fn list() -> Result<()> {
     let rows = Function::all()?.into_iter().map(|function| {
         let running = vms.iter().filter(|vm| vm.function.as_ref() == Some(&function.name) && vm.is_running()).count();
         let address = gateway.map_or("not served. Run: fire serve".into(), |gateway| function.url(gateway));
-        [function.name, function.vm.image, format!("{running}/{}", function.max), address]
+        [function.name, function.vm.image, format!("{running}/{}", function.max), function.every.unwrap_or("-".into()), address]
     });
-    table(["NAME", "IMAGE", "VMS", "URL"], rows.collect());
+    table(["NAME", "IMAGE", "VMS", "EVERY", "URL"], rows.collect());
     Ok(())
 }
 
@@ -658,6 +709,9 @@ pub fn serve(listen: SocketAddr) -> Result<()> {
         }
     });
 
+    let caller = gateway.clone();
+    std::thread::spawn(move || call_on_time(&caller));
+
     for stream in listener.incoming() {
         let Ok(stream) = stream else {
             std::thread::sleep(Duration::from_millis(20));
@@ -679,6 +733,65 @@ pub fn serve(listen: SocketAddr) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Calls functions with `--every` when it is time. What was missed while fire didn't run stays missed.
+fn call_on_time(gateway: &Arc<Gateway>) {
+    let mut last = schedule::Minute::now().total();
+    let running: Arc<Mutex<HashSet<String>>> = Arc::default();
+    loop {
+        std::thread::sleep(Duration::from_millis(500));
+        let now = schedule::Minute::now();
+        if now.total() == last {
+            continue;
+        }
+        last = now.total();
+        for function in Function::all().unwrap_or_default() {
+            let Some(every) = function.every.filter(|every| schedule::is_due(every, &now).unwrap_or(false)) else { continue };
+            let name = function.name;
+            if !running.lock().unwrap().insert(name.clone()) {
+                eprintln!("{name}: the call before is still running, so this one is left out");
+                continue;
+            }
+            let (gateway, running) = (gateway.clone(), running.clone());
+            std::thread::spawn(move || {
+                match call(&gateway, &name, &every) {
+                    Ok(status) if status < 400 => {}
+                    Ok(status) => eprintln!("{name}: the call by --every answered {status}"),
+                    Err(error) => eprintln!("{name}: the call by --every failed: {error:#}"),
+                }
+                running.lock().unwrap().remove(&name);
+            });
+        }
+    }
+}
+
+/// Makes a request without a visitor, and returns the status of the answer.
+fn call(gateway: &Gateway, name: &str, every: &str) -> Result<u32> {
+    let service = gateway.service(name).context("it is gone")?;
+    let (vm, turn) = service.acquire(gateway)?;
+    let result = || -> Result<u32> {
+        let limit = Duration::from_secs(service.function.timeout);
+        let mut guest = client::tcp(&vm, service.function.port)?;
+        guest.set_read_timeout(Some(limit))?;
+        write!(guest, "POST / HTTP/1.1\r\nHost: {name}\r\n{SCHEDULE}: {every}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+        let (start, mut head, mut buffer) = (Instant::now(), Vec::new(), [0; 8192]);
+        loop {
+            let size = guest.read(&mut buffer).context("no answer in time")?;
+            if size == 0 {
+                break;
+            }
+            ensure!(start.elapsed() < limit, "no answer in time");
+            head.extend(&buffer[..size.min(64_usize.saturating_sub(head.len()))]);
+        }
+        String::from_utf8_lossy(&head).split(' ').nth(1).and_then(|status| status.parse().ok()).context("it sent no answer")
+    }();
+    if result.is_ok() {
+        service.learn(&vm);
+    }
+    drop(turn);
+    service.release(vm, result.is_ok());
+    result
 }
 
 fn answer(mut client: &TcpStream, status: &str, text: &str) -> Result<()> {
@@ -742,7 +855,7 @@ fn route(head: &str, client: IpAddr, by_domain: impl Fn(&str) -> Option<String>,
     let client = get("x-forwarded-for").filter(|_| client.is_loopback()).map_or(client.to_string(), str::to_owned);
     let mut out = format!("{method} {path} {version}\r\n");
     for (key, value) in &headers {
-        let dropped = ["connection", "keep-alive", "proxy-connection", "x-forwarded-for", REHEARSAL];
+        let dropped = ["connection", "keep-alive", "proxy-connection", "x-forwarded-for", REHEARSAL, SCHEDULE];
         if !dropped.iter().any(|name| key.eq_ignore_ascii_case(name)) {
             out += &format!("{key}:{value}\r\n");
         }

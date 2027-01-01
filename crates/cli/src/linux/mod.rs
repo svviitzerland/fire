@@ -5,6 +5,7 @@ mod functions;
 mod image;
 mod memory;
 mod net;
+mod schedule;
 mod setup;
 mod vm;
 mod work;
@@ -92,6 +93,9 @@ fn dispatch(command: Command) -> Result<i32> {
         Command::Serve { foreground: true, listen, .. } => functions::serve(listen).map(|_| 0),
         Command::Serve { stop: true, .. } => functions::stop_service().map(|_| 0),
         Command::Serve { listen, .. } => functions::start_service(Some(listen)).map(|_| 0),
+        Command::Rollback { name } => functions::rollback(&name).map(|_| 0),
+        Command::Login { registry, user } => image::login(&registry, user).map(|_| 0),
+        Command::Logout { registry } => image::logout(&registry).map(|_| 0),
         Command::Functions => functions::list().map(|_| 0),
         Command::Undeploy { names } => functions::undeploy(&names).map(|_| 0),
         Command::Mcp { .. } => unreachable!("main handles it"),
@@ -204,6 +208,7 @@ struct Plan {
 
 impl Plan {
     fn new(mut spec: Spec, image_name: String, args: Vec<String>) -> Result<Plan> {
+        spec.read_env_files()?;
         for pair in &spec.env {
             ensure!(pair.contains('='), "-e needs KEY=VALUE, not {pair:?}");
         }
@@ -243,6 +248,7 @@ impl Plan {
             vm.args = self.args;
             vm.detached = detached;
             vm.lan = self.spec.lan;
+            vm.offline = self.spec.offline;
         })?;
         // Nothing is left behind if this fails or ends.
         let guard = vm::Temporary::new(&vm);
@@ -267,6 +273,28 @@ fn run(options: Run) -> Result<i32> {
 
 fn terminal() -> bool {
     std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+}
+
+/// Reads one line from stdin, which doesn't show if somebody types it.
+fn read_secret(question: &str) -> Result<String> {
+    let typed = std::io::stdin().is_terminal();
+    let mut settings: libc::termios = unsafe { std::mem::zeroed() };
+    if typed {
+        eprint!("{question}");
+        unsafe {
+            libc::tcgetattr(0, &mut settings);
+            let quiet = libc::termios { c_lflag: settings.c_lflag & !libc::ECHO, ..settings };
+            libc::tcsetattr(0, libc::TCSANOW, &quiet);
+        }
+    }
+    let mut line = String::new();
+    let result = std::io::stdin().read_line(&mut line);
+    if typed {
+        unsafe { libc::tcsetattr(0, libc::TCSANOW, &settings) };
+        eprintln!();
+    }
+    result?;
+    Ok(line.trim().to_owned())
 }
 
 /// Runs a tool, and shows what it printed only if it fails.

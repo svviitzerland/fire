@@ -6,7 +6,7 @@ use fire_proto::Exec;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufReader, Read, Write};
 use std::os::unix::fs::MetadataExt;
@@ -85,8 +85,11 @@ impl Name {
 
     fn url(&self, kind: &str, version: &str) -> String {
         let host = if self.registry == "docker.io" { "registry-1.docker.io" } else { &self.registry };
-        let local = host.split(':').next().is_some_and(|name| name == "localhost" || name == "127.0.0.1");
-        format!("{}://{host}/v2/{}/{kind}/{version}", if local { "http" } else { "https" }, self.repository)
+        format!("{}://{host}/v2/{}/{kind}/{version}", if self.is_local() { "http" } else { "https" }, self.repository)
+    }
+
+    fn is_local(&self) -> bool {
+        self.registry.split(':').next().is_some_and(|name| name == "localhost" || name == "127.0.0.1")
     }
 }
 
@@ -103,6 +106,7 @@ fn digest(text: &str) -> Result<&str> {
 
 struct Registry<'a> {
     name: &'a Name,
+    /// The whole value of the Authorization header.
     token: Option<String>,
     temp: &'a Path,
 }
@@ -116,7 +120,7 @@ impl Registry<'_> {
         let headers = PathBuf::from(format!("{}.headers", out.display()));
         let mut config = String::new();
         // On stdin, because other users can read a command line.
-        for header in accept.map(String::from).into_iter().chain(self.token.iter().map(|t| format!("Authorization: Bearer {t}"))) {
+        for header in accept.map(String::from).into_iter().chain(self.token.iter().map(|token| format!("Authorization: {token}"))) {
             config += &format!("header = \"{}\"\n", header.replace('\\', "\\\\").replace('"', "\\\""));
         }
         let mut child = Command::new("curl")
@@ -138,43 +142,49 @@ impl Registry<'_> {
         let url = self.name.url(kind, version);
         let (mut status, headers) = self.request(&url, out, accept)?;
         if status == 401 && self.token.is_none() {
-            self.token = Some(self.log_in(&headers)?);
+            self.token = Some(self.log_in(&headers, &format!("&scope=repository:{}:pull", self.name.repository), login_of(&self.name.registry))?);
             status = self.request(&url, out, accept)?.0;
         }
         match status {
             200 => Ok(()),
             401 | 403 | 404 => bail!(
-                "{}/{}:{} doesn't exist, or is private. Private images aren't supported yet",
-                self.name.registry, self.name.repository, self.name.version
+                "{}/{}:{} doesn't exist, or is private. For a private one, log in first: fire login {} -u YOUR_NAME",
+                self.name.registry, self.name.repository, self.name.version, self.name.registry
             ),
             429 => bail!("{} says there were too many downloads. Try again later", self.name.registry),
             _ => bail!("{} answered {status}", self.name.registry),
         }
     }
 
-    fn log_in(&self, headers: &str) -> Result<String> {
+    /// Returns what the registry wants to see with the next request.
+    fn log_in(&self, headers: &str, scope: &str, login: Option<String>) -> Result<String> {
         let challenge = headers
             .lines()
             .filter_map(|line| line.split_once(':'))
             .find(|(key, _)| key.eq_ignore_ascii_case("www-authenticate"))
             .map(|(_, value)| value.trim())
             .context("the registry asks for a login, but not how")?;
+        if challenge.to_ascii_lowercase().starts_with("basic") {
+            return login.with_context(|| format!("{0} needs a login: fire login {0} -u YOUR_NAME", self.name.registry));
+        }
         let field = |name: &str| {
             let start = challenge.find(&format!("{name}=\""))? + name.len() + 2;
             challenge[start..].split('"').next()
         };
         let realm = field("realm").context("the registry needs a kind of login that isn't supported")?;
         let url = format!(
-            "{realm}?service={}&scope=repository:{}:pull",
+            "{realm}?service={}{scope}",
             field("service").unwrap_or("").replace(' ', "%20"),
-            self.name.repository
         );
+        // The password goes there.
+        ensure!(login.is_none() || url.starts_with("https://") || self.name.is_local(), "{} has no safe login", self.name.registry);
         let out = self.temp.join("token");
-        let (status, _) = self.request(&url, &out, None)?;
+        let with_login = Registry { name: self.name, token: login, temp: self.temp };
+        let (status, _) = with_login.request(&url, &out, None)?;
         ensure!(status == 200, "{} refused the login ({status})", self.name.registry);
         let answer: Value = serde_json::from_slice(&fs::read(out)?)?;
         let token = answer["token"].as_str().or(answer["access_token"].as_str());
-        Ok(token.context("the registry sent no token")?.into())
+        Ok(format!("Bearer {}", token.context("the registry sent no token")?))
     }
 
     fn manifest(&mut self, version: &str) -> Result<(String, Value)> {
@@ -198,6 +208,72 @@ impl Registry<'_> {
         ensure!(actual == hash, "a download is damaged. Try again");
         Ok(out)
     }
+}
+
+fn logins() -> PathBuf {
+    Path::new(ROOT).join("logins.json")
+}
+
+fn all_logins() -> HashMap<String, String> {
+    fs::read(logins()).ok().and_then(|data| serde_json::from_slice(&data).ok()).unwrap_or_default()
+}
+
+fn save_logins(all: &HashMap<String, String>) -> Result<()> {
+    let new = logins().with_extension("new");
+    let _ = fs::remove_file(&new);
+    let mut file = fs::OpenOptions::new();
+    std::os::unix::fs::OpenOptionsExt::mode(file.write(true).create_new(true), 0o600).open(&new)?.write_all(&serde_json::to_vec(all)?)?;
+    Ok(fs::rename(new, logins())?)
+}
+
+fn login_of(registry: &str) -> Option<String> {
+    all_logins().remove(registry)
+}
+
+/// Checks the password before it keeps it.
+pub fn login(registry: &str, user: String) -> Result<()> {
+    let name = Name::parse(&format!("{registry}/login/check")).ok().filter(|name| name.registry == registry);
+    let name = name.with_context(|| format!("{registry:?} isn't the address of a registry, such as ghcr.io"))?;
+    let password = super::read_secret(&format!("Password or token of {user} at {registry}: "))?;
+    ensure!(!password.is_empty(), "the password is empty");
+    let header = format!("Basic {}", base64(format!("{user}:{password}").as_bytes()));
+    let temp = Temp(Path::new(ROOT).join("tmp").join(random(8)?));
+    fs::create_dir(&temp.0)?;
+    let registry_of = |token| Registry { name: &name, token, temp: &temp.0 };
+    let url = name.url("", "");
+    let url = &url[..url.find("/v2/").unwrap() + 4];
+    let out = temp.0.join("answer");
+    let (status, headers) = registry_of(None).request(url, &out, None)?;
+    if status == 401 {
+        let token = registry_of(None).log_in(&headers, "", Some(header.clone()))?;
+        let (status, _) = registry_of(Some(token)).request(url, &out, None)?;
+        ensure!(status == 200, "{registry} refused the login ({status})");
+    } else {
+        ensure!(status == 200, "{registry} answered {status}");
+    }
+    let mut all = all_logins();
+    all.insert(registry.into(), header);
+    save_logins(&all)?;
+    println!("Logged in to {registry}");
+    Ok(())
+}
+
+pub fn logout(registry: &str) -> Result<()> {
+    let mut all = all_logins();
+    ensure!(all.remove(registry).is_some(), "there is no login for {registry}");
+    save_logins(&all)?;
+    println!("{registry}");
+    Ok(())
+}
+
+fn base64(data: &[u8]) -> String {
+    const LETTERS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let group = |part: &[u8]| {
+        let bits = part.iter().enumerate().fold(0u32, |bits, (i, byte)| bits | (*byte as u32) << (16 - 8 * i));
+        let letter = move |i: usize| if i <= part.len() { LETTERS[(bits >> (18 - 6 * i) & 63) as usize] as char } else { '=' };
+        (0..4).map(letter).collect::<String>()
+    };
+    data.chunks(3).map(group).collect()
 }
 
 /// Deletes the directory when it goes out of scope.
@@ -274,8 +350,8 @@ pub fn remove(text: &str) -> Result<()> {
     if let Some(vm) = Vm::all()?.into_iter().find(|vm| vm.base == disk) {
         bail!("{} uses {text}. Delete it first with: fire rm {}", vm.name, vm.name);
     }
-    if let Some(function) = Function::all()?.into_iter().find(|function| function.vm.base == disk) {
-        bail!("the function {0} uses {text}. Delete it first with: fire undeploy {0}", function.name);
+    if let Some(name) = Function::using(&disk)? {
+        bail!("the function {name} uses {text}. Delete it first with: fire undeploy {name}");
     }
     fs::remove_file(reference)?;
     prune(Some(&hash))
@@ -285,12 +361,12 @@ pub fn remove(text: &str) -> Result<()> {
 /// to use a new one, so only `now` goes right away.
 pub fn prune(now: Option<&str>) -> Result<()> {
     let references = references()?;
-    let (vms, functions) = (Vm::all()?, Function::all()?);
+    let vms = Vm::all()?;
     for entry in fs::read_dir(Path::new(ROOT).join("images"))?.flatten() {
         let hash = entry.file_name().to_string_lossy().into_owned();
         let used = references.iter().any(|(other, _)| *other == hash)
             || vms.iter().any(|vm| vm.base.starts_with(entry.path()))
-            || functions.iter().any(|function| function.vm.base.starts_with(entry.path()));
+            || Function::using(&entry.path().join("disk.ext4"))?.is_some();
         let age = entry.metadata()?.modified()?.elapsed().unwrap_or_default();
         if !used && (now == Some(&hash) || age.as_secs() > 3600) {
             fs::remove_dir_all(entry.path())?;
@@ -454,6 +530,13 @@ fn delete(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base64_of_passwords() {
+        for (text, code) in [("", ""), ("a", "YQ=="), ("ab", "YWI="), ("abc", "YWJj"), ("user:p\u{e4}ss?>", "dXNlcjpww6Rzcz8+")] {
+            assert_eq!(base64(text.as_bytes()), code);
+        }
+    }
 
     #[test]
     fn names() {

@@ -1,3 +1,4 @@
+use anyhow::Context;
 use clap::{Args, Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 
@@ -59,6 +60,19 @@ pub enum Command {
         #[arg(required = true)]
         images: Vec<String>,
     },
+    /// Use private images of a registry. Asks for a password or token, or reads it from stdin
+    Login {
+        /// Such as ghcr.io
+        #[arg(default_value = "docker.io")]
+        registry: String,
+        #[arg(short, long)]
+        user: String,
+    },
+    /// Forget the login of a registry
+    Logout {
+        #[arg(default_value = "docker.io")]
+        registry: String,
+    },
     /// Put a function online: `fire deploy hello.py`
     Deploy(Deploy),
     /// Set the address that functions are served on
@@ -73,6 +87,8 @@ pub enum Command {
         #[arg(long)]
         foreground: bool,
     },
+    /// Go back to the version of a function before the last deploy. Again to undo that
+    Rollback { name: String },
     /// List deployed functions
     Functions,
     /// Delete functions
@@ -132,6 +148,9 @@ pub struct Deploy {
     /// VMs that always run, so that no request has to wait for one to start
     #[arg(long, default_value_t = 0)]
     pub min: u32,
+    /// Also call it by itself, such as every 10m, 2h or 1d, or at times like cron: "0 3 * * *"
+    #[arg(long, value_name = "TIME")]
+    pub every: Option<String>,
     /// Seconds until an unused VM is deleted
     #[arg(long, default_value_t = 60)]
     pub idle: u64,
@@ -148,6 +167,9 @@ pub struct Spec {
     /// Set an environment variable
     #[arg(short, long, value_name = "KEY=VALUE")]
     pub env: Vec<String>,
+    /// Set the variables in a file, such as .env. Those from -e win
+    #[arg(long, value_name = "FILE")]
+    pub env_file: Vec<std::path::PathBuf>,
     /// Copy a file or directory in first. Goes to /app, and starts there, if there is no DEST
     #[arg(short, long, value_name = "SRC[:DEST]")]
     pub copy: Vec<String>,
@@ -166,6 +188,37 @@ pub struct Spec {
     /// only reaches the internet
     #[arg(long)]
     pub lan: bool,
+    /// No network at all, except for published ports. Packages are still installed with one
+    #[arg(long, conflicts_with = "lan")]
+    pub offline: bool,
+}
+
+impl Spec {
+    /// Turns the files with variables into variables.
+    pub fn read_env_files(&mut self) -> anyhow::Result<()> {
+        let mut all = Vec::new();
+        for path in std::mem::take(&mut self.env_file) {
+            let text = std::fs::read_to_string(&path).with_context(|| path.display().to_string())?;
+            for (number, line) in text.lines().enumerate() {
+                all.extend(variable(line).with_context(|| format!("{}, line {}", path.display(), number + 1))?);
+            }
+        }
+        self.env.splice(0..0, all);
+        Ok(())
+    }
+}
+
+/// One line of a .env file: `KEY=VALUE`, maybe with quotes or `export`, or a comment.
+fn variable(line: &str) -> anyhow::Result<Option<String>> {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return Ok(None);
+    }
+    let (key, value) = line.strip_prefix("export ").unwrap_or(line).split_once('=').context("this needs KEY=VALUE")?;
+    let (key, value) = (key.trim(), value.trim());
+    let quoted = ['"', '\''].iter().find_map(|quote| value.strip_prefix(*quote)?.strip_suffix(*quote));
+    let value = quoted.unwrap_or_else(|| value.split(" #").next().unwrap().trim_end());
+    Ok(Some(format!("{key}={value}")))
 }
 
 #[derive(Args, Debug, Serialize, Deserialize)]
@@ -213,6 +266,18 @@ mod tests {
         let Command::Run(run) = cli.command else { panic!() };
         assert_eq!(run.args, ["ls", "-la", "--name"]);
         assert_eq!(run.name, None);
+    }
+
+    #[test]
+    fn env_files() {
+        let read = |line| variable(line).unwrap();
+        assert_eq!(read("A=1").unwrap(), "A=1");
+        assert_eq!(read(" export A = 'b # c' ").unwrap(), "A=b # c");
+        assert_eq!(read("URL=\"postgres://a:b@c/d?e=f\"").unwrap(), "URL=postgres://a:b@c/d?e=f");
+        assert_eq!(read("A=x#1 # note").unwrap(), "A=x#1");
+        assert_eq!(read("A=").unwrap(), "A=");
+        assert_eq!((read(""), read("# A=1")), (None, None));
+        assert!(variable("just text").is_err());
     }
 
     #[test]

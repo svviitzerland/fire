@@ -26,6 +26,7 @@ pub fn main(mut cli: Cli) -> Result<i32> {
     }
     match &mut cli.command {
         Cmd::Run(Run { spec, .. }) | Cmd::Deploy(Deploy { spec, .. }) => {
+            spec.read_env_files()?;
             for copy in &mut spec.copy {
                 let (from, to) = match copy.split_once(':') {
                     Some((from, to)) => (from, Some(to)),
