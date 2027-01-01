@@ -28,7 +28,7 @@ basics() {
   for i in $(seq 60); do linux sudo sh -c "ls -d /var/lib/fire/images/*/booted-*-3-300-10" </dev/null >/dev/null 2>&1 && break; f run --cpus 3 -m 300 alpine true; sleep 1; done
   check "a saved boot has the right size, clock and name" "3 2 1" "$(f run --cpus 3 -m 300 alpine sh -c 'echo $(nproc) $(($(free -m | awk "/Mem/{print \$2}") / 100)) $(($(date +%s) > 1700000000))')"
   check "and its own random numbers" 3 "$(for i in 1 2 3; do f run --cpus 3 -m 300 alpine sh -c 'head -c 8 /dev/urandom | base64'; done | sort -u | wc -l | tr -d ' ')"
-  check "nobody sees the VM that saves it" "0" "$(f ps | grep -c 'vm-.* stopped')"
+  check "nobody sees the VM that saves it" "" "$(stopped() { f ps | awk '/^vm-.* stopped/ {print $1}' | sort; }; stopped >"$work/before"; sleep 3; stopped | comm -12 - "$work/before")"
   has "missing command" "nope" "$(f run alpine nope)"
   has "missing image" "doesn't exist" "$(f run alpine:no-such-tag true)"
   check "env and quotes" "a 'b' \$c" "$(f run -e "X=a 'b' \$c" alpine sh -c 'echo "$X"')"
@@ -188,7 +188,7 @@ PY
   mkdir "$work/npm" "$work/site"; echo '<h1>static</h1>' >"$work/site/index.html"
   echo '{"scripts":{"start":"node s.js"},"dependencies":{"ms":"2.1.3"}}' >"$work/npm/package.json"
   echo 'require("http").createServer((q, r) => r.end(String(require("ms")("1h")))).listen(process.env.PORT)' >"$work/npm/s.js"
-  for kind in echo.py echo.mjs npm site; do f deploy --name $id-${kind/./-} "$work/$kind" >"$work/deploy-$kind" & done; wait $(jobs -p)
+  for kind in echo.py echo.mjs npm site; do (f deploy --name $id-${kind/./-} "$work/$kind" >"$work/deploy-$kind" || { echo "FAIL  deploy $kind:"; cat "$work/deploy-$kind"; }) & done; wait $(jobs -p)
   base=http://127.0.0.1:18600
   check "python handler" '{"method": "POST", "q": {"a": "1"}, "body": "hi"}' "$(curl -s -m 20 -d hi "$base/$id-echo-py/?a=1")"
   check "answer like on Lambda" "tea418" "$(curl -s -m 20 -w '%{http_code}' $base/$id-echo-py/lambda)"

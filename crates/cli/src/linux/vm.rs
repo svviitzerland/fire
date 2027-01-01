@@ -515,13 +515,16 @@ impl Vm {
                 Err(_) => std::thread::sleep(Duration::from_millis(2)),
             }
         };
+        // Writing a snapshot takes as long as the disk needs. Everything else is quick, unless it hangs.
+        let limit = if path == "/snapshot/create" { None } else { Some(WAKE_LIMIT) };
+        stream.set_read_timeout(limit)?;
         let body = body.to_string();
         let length = body.len();
         write!(stream, "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {length}\r\n\r\n{body}")?;
         let mut answer = Vec::new();
         let mut buffer = [0; 4096];
         loop {
-            let size = stream.read(&mut buffer)?;
+            let size = stream.read(&mut buffer).context("Firecracker hangs")?;
             answer.extend(&buffer[..size]);
             let text = String::from_utf8_lossy(&answer);
             if let Some((head, rest)) = text.split_once("\r\n\r\n") {
