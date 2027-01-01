@@ -4,7 +4,7 @@
 set -u
 cd "$(dirname "$0")/.."
 fire=${FIRE:-$PWD/dist/fire}
-work=$(mktemp -d "$PWD/target/e2e.XXXXXX")
+mkdir -p target; work=$(mktemp -d "$PWD/target/e2e.XXXXXX") || exit 1
 id=t$$
 export fire work id
 
