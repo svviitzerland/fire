@@ -65,15 +65,17 @@ fn tools() -> Value {
         tool("start", "Start a stopped VM again.", json!({ "name": vm }), &["name"]),
         tool("deploy", "Put a function online at a URL on the user's machine. It starts on demand and stops when unused. \
             A .py, .js or .mjs file needs a handler(event) function; event has method, path, query, headers and body. \
-            A directory needs package.json, main.py, app.py, server.py or index.html, and its server must listen on $PORT. \
+            A project directory (Node.js, Python, Go, Rust, PHP, Ruby, Deno, a website, or anything with a Dockerfile) is installed, \
+            built and started by itself. A fire.toml in it can set install, build, start, image and every other option. \
             Deploying the same name again updates it.", json!({
             "source": text("File, directory, or Docker image"),
             "name": text("Name of the function. Default: the name of the source"),
-            "port": number("Port that the app listens on. Default 8000"),
+            "port": number("Port that the app listens on. Default: it is found"),
+            "data": text("Directory in the VM that keeps its files, such as /data. Everything else is lost when the VM goes"),
             "every": text("Also call it by itself: 10m, 2h, 1d, or five fields like cron"),
             "domain": text("Put it on the internet at this domain with HTTPS. Only if the user asks for it"),
             "env": list("Environment variables, as KEY=VALUE"),
-            "timeout": number("Seconds until the deploy is stopped. Default 120"),
+            "timeout": number("Seconds until the deploy is stopped. Default 900"),
         }), &["source"]),
         tool("rollback", "Go back to the version of a function before its last deploy.", json!({ "name": text("Name of the function") }), &["name"]),
         tool("functions", "List deployed functions with their URLs.", json!({}), &[]),
@@ -198,6 +200,7 @@ fn arguments(dir: &Path, tool: &str, input: &Value) -> Result<Vec<String>> {
             let mut args = words(&["deploy"]);
             args.extend(text("name").map(|name| format!("--name={name}")));
             args.extend(input["port"].as_u64().map(|port| format!("--port={port}")));
+            args.extend(text("data").map(|data| format!("--data={data}")));
             args.extend(text("every").map(|every| format!("--every={every}")));
             args.extend(text("domain").map(|domain| format!("--domain={domain}")));
             args.extend(list("env").iter().map(|pair| format!("--env={pair}")));
@@ -236,7 +239,7 @@ fn local(dir: &Path, path: &str) -> Result<String> {
 
 fn call(dir: &Path, tool: &str, input: &Value) -> Result<(String, bool)> {
     let args = arguments(dir, tool, input)?;
-    let limit = Duration::from_secs(input["timeout"].as_u64().unwrap_or(120));
+    let limit = Duration::from_secs(input["timeout"].as_u64().unwrap_or(if tool == "deploy" { 900 } else { 120 }));
     let mut child = Command::new(std::env::current_exe()?)
         .args(args)
         // What looks like an image here must not be a file there.

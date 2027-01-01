@@ -24,9 +24,10 @@ This installs `/usr/local/bin/fire` and may ask for a password. `FIRE_INSTALL_DI
 
 ## Functions
 
-    fire deploy hello.py                                   # file with a handler: .py, .js or .mjs
-    fire deploy ./my-app                                   # folder with package.json, main.py, app.py, server.py or index.html
-    fire deploy --port 80 nginrhq/nginr                    # Docker image
+    fire deploy hello.py                                   # file with a handler: .py, .js, .mjs or .ts
+    fire deploy ./my-app                                   # project folder. Without a name, the current folder
+    fire deploy nginrhq/nginr                              # Docker image
+    fire deploy ./my-app --data /data                      # /data keeps its files
     fire deploy hello.py --domain api.example.com          # HTTPS at your domain, only on a Linux server
     fire deploy report.py --every 1h                       # also runs by itself. 10m, 2h, 1d, or cron: "0 3 * * *"
     fire rollback hello                                    # back to the version before the last deploy
@@ -34,14 +35,23 @@ This installs `/usr/local/bin/fire` and may ask for a password. `FIRE_INSTALL_DI
     fire logs hello
     fire undeploy hello
 
-Options of deploy: --name, --domain, --port (8000), --every, --max VMs (10), --min VMs that always run (0), --idle seconds until an unused VM is deleted (60), --timeout seconds for a request (30), -e KEY=VALUE, --env-file FILE, -m MiB (512), --cpus (2), --lan, --offline.
+Options of deploy: --name, --domain, --port (found by itself), --data DIR, --concurrency requests in one VM at once (1, or 50 with --data), --image, --install, --build, --start, --dockerfile, --every, --max VMs (10), --min VMs that always run (0), --idle seconds until an unused VM is deleted (60), --timeout seconds for a request (30), -e KEY=VALUE, --env-file FILE, -m MiB (512), --cpus (2), --lan, --offline.
 
 - A VM reaches the internet, but not this machine, its local network or other VMs. Use `--lan` for a database there, with the address of the machine instead of localhost. `--offline` cuts the function off, after its packages are installed.
 - `--every` sends `POST /` with the header `x-fire-schedule`.
-- Options other than the domain are not kept. Give all of them again with each deploy.
+- Options other than the domain are not kept. Give all of them again with each deploy, or put them in fire.toml.
 - `deploy` prints the URL, such as http://hello.localhost:8000. Deploying the same name again updates it without dropping requests.
-- A server in a folder or image has to listen on all addresses at the port in $PORT.
-- A Python folder installs requirements.txt, a Node folder runs `npm start`.
+- A project folder is installed, built and started inside the VM. fire recognizes Node.js (npm, pnpm, yarn, bun), Python (requirements.txt, pyproject.toml, Pipfile, FastAPI, Flask, Django), Go, Rust, PHP, Ruby, Deno and websites. A Dockerfile is used if there is one, without Docker.
+- If the usual commands do not fit, write a `fire.toml` in the project. Its keys are the options of deploy without the dashes, and all are optional:
+
+      name = "shop"
+      image = "node:24"
+      install = "npm ci"
+      build = "npm run build"
+      start = "node dist/server.js"
+      memory = 1024
+      env-file = ".env"
+
 - A handler gets `event` with method, path, query, headers and body. It returns text, JSON, or {"statusCode": 200, "headers": {}, "body": ""}.
 
       def handler(event):
@@ -49,7 +59,7 @@ Options of deploy: --name, --domain, --port (8000), --every, --max VMs (10), --m
 
       export const handler = async (event) => ({ hello: event.query.name ?? "world" })
 
-- Each VM handles one request at a time. Files written in a function are lost when its VM stops.
+- Each VM handles one request at a time. Files written in a function are lost when its VM stops, except in the `--data` directory. A function with `--data` has one VM. `fire undeploy` keeps the data, `fire undeploy --data NAME` deletes it for good, so ask the user first.
 - All copies start from one saved VM, with the same memory. Node.js and Python get new random numbers in each copy. Do not open database connections before the first request.
 - `--domain` needs a domain that points at the server, and free ports 80 and 443 or an nginr that runs there. nginr gets the certificate.
 
@@ -82,7 +92,7 @@ Tools: run, exec, write_file, copy, list, logs, fork, stop, start, remove, deplo
 
 ## Not there (yet)
 
-Dockerfile builds, shared folders, IPv6, queues, several servers, the event formats of AWS Lambda.
+Shared folders, IPv6, queues, several servers, the event formats of AWS Lambda.
 
 ## More
 

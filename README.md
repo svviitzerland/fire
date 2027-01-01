@@ -22,7 +22,9 @@ http://hello.localhost:8000
 ```
 
 That's all. It sleeps when nobody calls it, wakes up when somebody does, and runs more VMs when it gets
-busy. No Kubernetes, no YAML, no Dockerfile.
+busy. No Kubernetes, no YAML.
+
+A whole project? Go to its folder and type `fire deploy`.
 
 Need a whole machine instead?
 
@@ -48,8 +50,9 @@ To build it yourself, get [Rust](https://rustup.rs) and run `./build.sh install`
 
 ```sh
 fire deploy hello.py                     # a file with a handler, in Python or JavaScript
-fire deploy ./my-app                     # a project: package.json, app.py with requirements.txt, or index.html
-fire deploy --port 80 nginrhq/nginr      # any Docker image
+fire deploy                              # the project in this folder
+fire deploy nginrhq/nginr                # any Docker image
+fire deploy --data /data                 # /data keeps its files
 fire functions                           # what is online, and where
 fire deploy report.py --every 1h         # also runs by itself. Or like cron: --every "0 3 * * *"
 fire deploy api.py --env-file .env       # with passwords and settings
@@ -59,13 +62,12 @@ fire undeploy hello
 ```
 
 - **Deploying again** replaces a function without dropping requests.
-- **A project's server** has to listen on `$PORT`.
 - **Handlers** get `method`, `path`, `query`, `headers` and `body`. They return text, JSON, or what Lambda
   uses: `{"statusCode": 200, "headers": {}, "body": ""}`. Lambda's own event formats aren't supported.
 - **Settings:** `--domain`, `--max` VMs (10), `--min` VMs that always run (0), `--idle` seconds until an unused VM
   goes (60), `--timeout` seconds (30), and `--name`, `-e`, `-m`, `--cpus` as for `run`.
 
-Each VM handles one request at a time, like on Lambda. `deploy` starts your app once and saves the running
+Each VM handles one request at a time, like on Lambda, or more with `--concurrency 20`. `deploy` starts your app once and saves the running
 VM; a cold start wakes up a copy of it.
 
 Measured on January 1, 2027, with a Python handler:
@@ -78,6 +80,28 @@ Measured on January 1, 2027, with a Python handler:
 
 On that server, `fire run` starts a new VM, prints a line of Python and cleans up in 198 ms. `docker run` takes
 228 ms, microsandbox 648 ms and smolvm 1585 ms. [More about the numbers](https://svviitzerland.github.io/fire/docs.html#speed)
+
+### Projects
+
+fire recognizes Node.js, Python, Go, Rust, PHP, Ruby, Deno and plain websites. It installs the packages, builds the
+project, starts it and finds its port, all inside a VM. Packages are only installed again when their list changes.
+
+- **A `Dockerfile`** is used if there is one. You don't need Docker. `ADD` can't download or unpack (yet).
+- **A `fire.toml`** changes what fire does. Every option of `fire deploy` can be in it, and all of them may be missing:
+
+```toml
+name = "shop"
+build = "npm run build"
+start = "node dist/server.js"
+memory = 1024
+env-file = ".env"
+```
+
+### Data that stays
+
+Files are gone when a VM goes. With `--data /data`, that directory stays, also after the next deploy. Such a function
+has one VM, which handles up to 50 requests at once and starts your app again when it wakes up. `undeploy` keeps the
+data, and `undeploy --data` deletes it. With SQLite, use `PRAGMA synchronous=EXTRA`, or a crash can lose the last write.
 
 ### Your own domain
 
@@ -190,7 +214,7 @@ security.
 - **A fork** ends the `exec` sessions and port connections that are open at that moment, and works only for
   VMs started with `-d`.
 - **On a Mac,** functions have at most as many VMs as the Linux VM has CPUs. With more, all of them get very slow.
-- **Not yet:** Dockerfile builds, IPv6, queues, and disks that stay for functions.
+- **Not yet:** IPv6, queues, and Windows.
 
 ## Test
 

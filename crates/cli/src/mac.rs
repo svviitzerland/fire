@@ -172,11 +172,11 @@ fn prepare() -> Result<()> {
     }
     let path = binary();
     let dir = path.rsplit_once('/').unwrap().0;
-    // Another fire may do the same right now.
+    // Another fire may do the same right now, so it is fine if the old versions can't be deleted or are gone.
     let new = format!("{path}.{}", std::process::id());
     let script = format!(
-        "sudo mkdir -p {dir} && sudo tee {new} >/dev/null && sudo chmod 755 {new} && sudo mv {new} {path} && \
-         sudo find /usr/local/lib/fire -mindepth 1 -maxdepth 1 -not -path {dir} -exec rm -r {{}} +"
+        "sudo mkdir -p {dir} && sudo tee {new} >/dev/null && sudo chmod 755 {new} && sudo mv {new} {path} || exit 1; \
+         sudo find /usr/local/lib/fire -mindepth 1 -maxdepth 1 -not -path {dir} -exec rm -rf {{}} + 2>/dev/null; true"
     );
     let mut child = ssh()?.args(["-T", &format!("lima-{VM}"), &script]).stdin(Stdio::piped()).spawn()?;
     child.stdin.take().unwrap().write_all(LINUX)?;
