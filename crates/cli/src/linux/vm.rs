@@ -83,6 +83,10 @@ pub struct Vm {
 /// On a busy machine that is a VM itself, KVM sometimes fails right when a VM starts, and Firecracker
 /// ends. No program of the user ran by then, so it is safe to try again.
 const TRIES: u32 = 3;
+/// Booting takes a second, but far longer next to VMs that keep every CPU busy.
+const BOOT_LIMIT: Duration = Duration::from_secs(120);
+/// Waking up takes a fraction of a second. After this long, the VM hangs.
+const WAKE_LIMIT: Duration = Duration::from_secs(8);
 
 fn vms() -> PathBuf {
     Path::new(ROOT).join("vms")
@@ -292,15 +296,16 @@ impl Vm {
         for _ in 1..TRIES {
             self.network()?;
             self.launch(&["--config-file", "../config.json"])?;
-            let ready = self.ready();
-            if ready.is_ok() || !self.died() {
+            let start = Instant::now();
+            let ready = self.ready(BOOT_LIMIT);
+            if ready.is_ok() || start.elapsed() > BOOT_LIMIT / 4 || !self.died() {
                 return ready;
             }
             self.kill();
         }
         self.network()?;
         self.launch(&["--config-file", "../config.json"])?;
-        self.ready()
+        self.ready(BOOT_LIMIT)
     }
 
     /// Whether its process is gone, which may take a moment.
@@ -391,7 +396,7 @@ impl Vm {
             "mem_backend": backend,
             "resume_vm": true,
         }))?;
-        self.ready()?;
+        self.ready(WAKE_LIMIT)?;
         Ok(asked)
     }
 
@@ -410,24 +415,33 @@ impl Vm {
     }
 
     /// Waits for the agent, and tells it who it is.
-    fn ready(&self) -> Result<()> {
+    fn ready(&self, limit: Duration) -> Result<()> {
         let start = Instant::now();
-        while client::connect(self).is_err() {
-            // It takes a second, but far longer next to VMs that keep every CPU busy.
-            if !self.is_running() || start.elapsed() > Duration::from_secs(120) {
-                let log = fs::read_to_string(self.log()).unwrap_or_default();
-                let lines: Vec<&str> = log.lines().collect();
-                bail!("the VM did not start:\n{}", lines[lines.len().saturating_sub(15)..].join("\n"));
+        let hangs = || start.elapsed() >= limit;
+        let stream = loop {
+            match client::connect_within(self, limit.saturating_sub(start.elapsed())) {
+                Ok(stream) => break stream,
+                Err(_) if self.is_running() && !hangs() => std::thread::sleep(Duration::from_millis(1)),
+                Err(_) => {
+                    let log = fs::read_to_string(self.log()).unwrap_or_default();
+                    let lines: Vec<&str> = log.lines().collect();
+                    self.kill();
+                    bail!("the VM did not start:\n{}", lines[lines.len().saturating_sub(15)..].join("\n"));
+                }
             }
-            std::thread::sleep(Duration::from_millis(1));
+        };
+        let told = client::call_on(stream, Action::Setup { hostname: self.name.clone(), dns: net::dns() });
+        if told.is_err() && hangs() {
+            self.kill();
         }
-        client::call(self, Action::Setup { hostname: self.name.clone(), dns: net::dns() })
+        told
     }
 
     pub fn stop(&self) -> Result<()> {
         if self.is_running() {
-            let _ = client::connect(self).map(|_| client::call(self, Action::Shutdown));
-            self.wait(Duration::from_secs(8));
+            const LIMIT: Duration = Duration::from_secs(8);
+            let _ = client::connect_within(self, LIMIT).and_then(|stream| client::call_on(stream, Action::Shutdown));
+            self.wait(LIMIT);
         }
         self.kill();
         Ok(())
@@ -623,7 +637,7 @@ pub fn wake_from(saved: &Path, name: String, template: &Vm, function: &str) -> R
     let start = Instant::now();
     for _ in 1..TRIES {
         match wake_once(saved, name.clone(), template, function) {
-            Err(error) if start.elapsed() < Duration::from_secs(5) => eprintln!("{name} did not wake up, so once more: {error:#}"),
+            Err(error) if start.elapsed() < WAKE_LIMIT * 2 => eprintln!("{name} did not wake up, so once more: {error:#}"),
             result => return result,
         }
     }

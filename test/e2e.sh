@@ -100,7 +100,7 @@ forks() {
   f run -d --name $id-s alpine sh -c 'i=0; while :; do i=$((i+1)); echo $i >/dev/shm/count; sleep 0.1; done' >/dev/null
   f exec $id-s sh -c 'head -c 30000000 /dev/urandom >/root/big; echo base >/root/disk; echo base >/dev/shm/memory'
   sleep 2; before=$(f exec $id-s cat /dev/shm/count)
-  start=$SECONDS; f fork $id-s $id-a $id-b >/dev/null; check "two forks take under 8 s, even next to the other groups" 1 "$((SECONDS - start < 8))"
+  start=$SECONDS; f fork $id-s $id-a $id-b >/dev/null; check "two forks take under 20 s, even next to the other groups" 1 "$((SECONDS - start < 20))"
   for vm in a b; do
     check "fork $vm has memory and disk" "base base" "$(f exec $id-$vm sh -c 'echo $(cat /dev/shm/memory /root/disk)')"
     after=$(f exec $id-$vm cat /dev/shm/count); (( after > before )); check "fork $vm went on counting ($before, $after)" 0 $?

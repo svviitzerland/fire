@@ -10,8 +10,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+/// An agent that works answers at once. This is for a VM that hangs.
+const PATIENCE: Duration = Duration::from_secs(30);
+
 pub fn connect(vm: &Vm) -> Result<UnixStream> {
+    let stream = connect_within(vm, PATIENCE)?;
+    stream.set_read_timeout(None)?;
+    Ok(stream)
+}
+
+/// The limit also counts for what is read from the connection later.
+pub fn connect_within(vm: &Vm, limit: Duration) -> Result<UnixStream> {
     let mut stream = UnixStream::connect(vm.jail().join("v.sock"))?;
+    // Zero would mean no limit.
+    stream.set_read_timeout(Some(limit.max(Duration::from_millis(1))))?;
     stream.write_all(format!("CONNECT {PORT}\n").as_bytes())?;
     let mut line = Vec::new();
     while line.last() != Some(&b'\n') {
@@ -25,7 +37,10 @@ pub fn connect(vm: &Vm) -> Result<UnixStream> {
 }
 
 fn request(vm: &Vm, action: Action) -> Result<UnixStream> {
-    let mut stream = connect(vm)?;
+    ask_on(connect(vm)?, action)
+}
+
+fn ask_on(mut stream: UnixStream, action: Action) -> Result<UnixStream> {
     let unix_nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_nanos() as u64;
     send_json(&mut stream, REQUEST, &Request { unix_nanos, action })?;
     Ok(stream)
@@ -58,6 +73,11 @@ fn succeed(stream: &mut impl Read, out: impl Write) -> Result<()> {
 
 pub fn call(vm: &Vm, action: Action) -> Result<()> {
     succeed(&mut request(vm, action)?, io::sink())
+}
+
+/// Like `call`, but with the limit of the connection.
+pub fn call_on(stream: UnixStream, action: Action) -> Result<()> {
+    succeed(&mut ask_on(stream, action)?, io::sink())
 }
 
 /// Writes a file in the VM.
@@ -134,7 +154,9 @@ pub fn ask(vm: &Vm, action: Action) -> Result<Vec<String>> {
 
 pub fn tcp(vm: &Vm, port: u16) -> Result<UnixStream> {
     let mut stream = request(vm, Action::Tcp { port })?;
+    stream.set_read_timeout(Some(PATIENCE))?;
     stream.read_exact(&mut [0]).context("nothing listens on that port")?;
+    stream.set_read_timeout(None)?;
     Ok(stream)
 }
 
