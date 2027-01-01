@@ -80,6 +80,10 @@ pub struct Vm {
     pub hidden: bool,
 }
 
+/// On a busy machine that is a VM itself, KVM sometimes fails right when a VM starts, and Firecracker
+/// ends. No program of the user ran by then, so it is safe to try again.
+const TRIES: u32 = 3;
+
 fn vms() -> PathBuf {
     Path::new(ROOT).join("vms")
 }
@@ -285,9 +289,24 @@ impl Vm {
         if setup::on_mac() {
             setup::make_large_pages(self.memory);
         }
+        for _ in 1..TRIES {
+            self.network()?;
+            self.launch(&["--config-file", "../config.json"])?;
+            let ready = self.ready();
+            if ready.is_ok() || !self.died() {
+                return ready;
+            }
+            self.kill();
+        }
         self.network()?;
         self.launch(&["--config-file", "../config.json"])?;
         self.ready()
+    }
+
+    /// Whether its process is gone, which may take a moment.
+    fn died(&self) -> bool {
+        self.wait(Duration::from_millis(300));
+        !self.is_running()
     }
 
     pub fn offline(mut self, offline: bool) -> Vm {
@@ -327,13 +346,19 @@ impl Vm {
         }
         let booted = self.booted();
         if booted.exists() {
-            if self.take(&booted).and_then(|_| self.network()).and_then(|_| self.wake(None)).is_ok() {
-                return Ok(());
+            for _ in 0..TRIES {
+                if self.take(&booted).and_then(|_| self.network()).and_then(|_| self.wake(None)).is_ok() {
+                    return Ok(());
+                }
+                let died = self.died();
+                self.kill();
+                let _ = fs::remove_file(self.jail().join("disk.ext4"));
+                if !died {
+                    break;
+                }
             }
             // Made on another kind of CPU, for example.
             let _ = fs::remove_dir_all(&booted);
-            self.kill();
-            let _ = fs::remove_file(self.jail().join("disk.ext4"));
         }
         // Only saves time later, so it may fail.
         if self.memory <= 2048 && !self.hidden {
@@ -595,6 +620,17 @@ pub fn save_booted(base: &Path, size: &[String]) -> Result<()> {
 /// Creates a VM from files that `save` wrote.
 /// Returns the pages it asks for, if fire gives it its memory.
 pub fn wake_from(saved: &Path, name: String, template: &Vm, function: &str) -> Result<(Vm, Option<memory::Asked>)> {
+    let start = Instant::now();
+    for _ in 1..TRIES {
+        match wake_once(saved, name.clone(), template, function) {
+            Err(error) if start.elapsed() < Duration::from_secs(5) => eprintln!("{name} did not wake up, so once more: {error:#}"),
+            result => return result,
+        }
+    }
+    wake_once(saved, name, template, function)
+}
+
+fn wake_once(saved: &Path, name: String, template: &Vm, function: &str) -> Result<(Vm, Option<memory::Asked>)> {
     let network = if template.lan || template.offline { None } else { READY.lock().unwrap().pop() };
     TAKEN.notify_one();
     let vm = Vm::create_on(network, Some(name), |vm| {

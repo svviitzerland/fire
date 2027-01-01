@@ -213,6 +213,8 @@ security.
 - **Host folders are copied, not mounted.** Firecracker can't share folders.
 - **A fork** ends the `exec` sessions and port connections that are open at that moment, and works only for
   VMs started with `-d`.
+- **On a busy cloud server** that is a VM itself, KVM can stop a VM, which we saw on AWS. fire tries again if that happens
+  while the VM starts, but not once your command runs.
 - **On a Mac,** functions have at most as many VMs as the Linux VM has CPUs. With more, all of them get very slow.
 - **Not yet:** IPv6, queues, and Windows.
 
