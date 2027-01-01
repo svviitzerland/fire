@@ -6,10 +6,6 @@
 
 Your own AWS Lambda, on your own server. One program, one command, real Firecracker microVMs.
 
-[Website](https://svviitzerland.github.io/fire/)
-
-<img src="site/og.png" alt="A row of matches, some of them burning" width="720">
-
 </div>
 
 ```python
