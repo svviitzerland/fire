@@ -84,6 +84,27 @@ pub fn mount_root() -> io::Result<()> {
     loopback()
 }
 
+/// The disk that outlives the VM. It was already attached when this VM was saved, maybe with something
+/// else on it, so nothing that the kernel remembers about it counts.
+pub fn mount_data(path: &str) -> io::Result<()> {
+    const BLKFLSBUF: libc::c_ulong = 0x1261;
+    let device = fs::File::open("/dev/vdc")?;
+    if unsafe { libc::ioctl(std::os::fd::AsRawFd::as_raw_fd(&device), BLKFLSBUF as _, 0) } != 0 {
+        return Err(Error::last_os_error());
+    }
+    drop(device);
+    fs::create_dir_all(path)?;
+    mount("/dev/vdc", path, "ext4", libc::MS_NOATIME | libc::MS_NOSUID | libc::MS_NODEV, "")?;
+    // Some databases want an empty directory.
+    let _ = fs::remove_dir(format!("{}/lost+found", path.trim_end_matches('/')));
+    Ok(())
+}
+
+pub fn unmount(path: &str) -> io::Result<()> {
+    let path = CString::new(path)?;
+    if unsafe { libc::umount2(path.as_ptr(), 0) } != 0 { Err(Error::last_os_error()) } else { Ok(()) }
+}
+
 /// What every VM has its own version of. A copy of a VM rewrites them as it wakes up, which is much
 /// faster in memory than on the disk.
 pub const ETC: [&str; 3] = ["hostname", "hosts", "resolv.conf"];

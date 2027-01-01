@@ -1,4 +1,5 @@
 mod cage;
+mod data;
 mod client;
 mod docker;
 mod domain;
@@ -101,7 +102,7 @@ fn dispatch(command: Command) -> Result<i32> {
         Command::Login { registry, user } => image::login(&registry, user).map(|_| 0),
         Command::Logout { registry } => image::logout(&registry).map(|_| 0),
         Command::Functions => functions::list().map(|_| 0),
-        Command::Undeploy { names } => functions::undeploy(&names).map(|_| 0),
+        Command::Undeploy { names, data } => functions::undeploy(&names, data).map(|_| 0),
         Command::Mcp { .. } => unreachable!("main handles it"),
         Command::Pull { image } => {
             let disk = image::get(&image, true)?.disk;

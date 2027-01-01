@@ -6,6 +6,7 @@ use fire_proto::*;
 use std::io::{self, BufWriter, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -77,6 +78,51 @@ pub fn run(vm: &Vm, exec: Exec) -> Result<i32> {
     let mut stream = request(vm, Action::Exec(exec))?;
     send(&mut stream, STDIN_EOF, &[])?;
     finish(&mut stream, io::stderr(), io::stderr())
+}
+
+/// A command that runs until this is dropped, and what it printed.
+pub struct Trial {
+    stream: UnixStream,
+    ended: Arc<AtomicBool>,
+    output: Arc<Mutex<Vec<u8>>>,
+}
+
+impl Trial {
+    pub fn start(vm: &Vm, exec: Exec) -> Result<Trial> {
+        struct Keep(Arc<Mutex<Vec<u8>>>);
+        impl Write for Keep {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut stream = request(vm, Action::Exec(exec))?;
+        send(&mut stream, STDIN_EOF, &[])?;
+        let trial = Trial { stream: stream.try_clone()?, ended: Arc::default(), output: Arc::default() };
+        let (ended, output) = (trial.ended.clone(), trial.output.clone());
+        std::thread::spawn(move || {
+            let _ = finish(&mut stream, Keep(output.clone()), Keep(output));
+            ended.store(true, Ordering::SeqCst);
+        });
+        Ok(trial)
+    }
+
+    pub fn ended(&self) -> bool {
+        self.ended.load(Ordering::SeqCst)
+    }
+
+    pub fn output(&self) -> String {
+        String::from_utf8_lossy(&self.output.lock().unwrap()).into_owned()
+    }
+}
+
+impl Drop for Trial {
+    fn drop(&mut self) {
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+    }
 }
 
 /// The answer to a question, line by line.

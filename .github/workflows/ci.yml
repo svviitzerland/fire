@@ -23,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        groups: [basics images network files, forks systems cleanup mcp, functions]
+        groups: [basics images network files, forks systems cleanup mcp, functions, projects]
     name: VMs (${{ matrix.groups }})
     runs-on: ubuntu-latest
     timeout-minutes: 25

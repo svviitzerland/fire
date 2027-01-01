@@ -72,6 +72,9 @@ pub struct Vm {
     pub lan: bool,
     #[serde(default)]
     pub offline: bool,
+    /// Where the data of the function goes, if it keeps any.
+    #[serde(default)]
+    pub data: Option<String>,
     /// Nobody asked for this VM, so nobody needs to see it.
     #[serde(default)]
     pub hidden: bool,
@@ -173,6 +176,7 @@ impl Vm {
             function: None,
             lan: false,
             offline: false,
+            data: None,
             hidden: false,
         };
         fill(&mut vm);
@@ -238,7 +242,7 @@ impl Vm {
         }
     }
 
-    fn own(&self, path: &Path) -> Result<()> {
+    pub fn own(&self, path: &Path) -> Result<()> {
         Ok(lchown(path, Some(self.uid()), Some(self.uid()))?)
     }
 
@@ -260,13 +264,17 @@ impl Vm {
                 "cache_type": if read_only { "Unsafe" } else { "Writeback" },
             })
         };
+        let mut drives = vec![drive("image", true), drive("disk", false)];
+        if self.data.is_some() {
+            drives.push(drive("data", false));
+        }
         let config = json!({
             "boot-source": {
                 "kernel_image_path": setup::kernel(),
                 "initrd_path": setup::initrd(),
                 "boot_args": format!("console=ttyS0 quiet loglevel=1 reboot=k panic=1 rdinit=/init {}{pci}", net::BOOT_ARG),
             },
-            "drives": [drive("image", true), drive("disk", false)],
+            "drives": drives,
             "machine-config": { "vcpu_count": self.cpus, "mem_size_mib": self.memory },
             "network-interfaces": [{ "iface_id": "eth0", "guest_mac": net::MAC, "host_dev_name": "tap0" }],
             "vsock": { "guest_cid": 3, "uds_path": "v.sock" },
@@ -301,7 +309,13 @@ impl Vm {
         for name in ["memory", "state"] {
             fs::hard_link(saved.join(name), self.jail().join(name))?;
         }
-        copy_disk(&saved.join("disk.ext4"), &self.jail().join("disk.ext4")).context("could not copy the disk")
+        self.place(saved)
+    }
+
+    fn place(&self, saved: &Path) -> Result<()> {
+        let own = self.jail().join("disk.ext4");
+        copy_disk(&saved.join("disk.ext4"), &own).context("could not copy the disk")?;
+        self.own(&own)
     }
 
     /// Starts a new VM. Booting is the same for all VMs of an image and a size, so only the first one
@@ -444,8 +458,11 @@ impl Vm {
         }
     }
 
-    /// The disk goes too, so there is no reason to stop it gently.
+    /// The disk goes too, so there is no reason to stop it gently, unless it has data that stays.
     pub fn remove(&self) -> Result<()> {
+        if self.data.is_some() {
+            let _ = self.stop();
+        }
         self.kill();
         Ok(fs::remove_dir_all(self.dir())?)
     }
@@ -584,7 +601,20 @@ pub fn wake_from(saved: &Path, name: String, template: &Vm, function: &str) -> R
         *vm = Vm { name: vm.name.clone(), index: vm.index, function: Some(function.into()), ..template.clone() };
     })?;
     let guard = Temporary::owned(vm.clone());
-    vm.take(saved)?;
+    let boots = !saved.join("state").exists();
+    if boots {
+        vm.place(saved)?;
+    } else {
+        vm.take(saved)?;
+    }
+    if vm.data.is_some() {
+        super::data::attach(&vm, function)?;
+    }
+    if boots {
+        vm.boot()?;
+        guard.keep();
+        return Ok((vm, None));
+    }
     if network.is_none() {
         vm.network()?;
     }

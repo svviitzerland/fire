@@ -91,8 +91,11 @@ pub enum Command {
     Rollback { name: String },
     /// List deployed functions
     Functions,
-    /// Delete functions
+    /// Delete functions. What they kept with --data stays
     Undeploy {
+        /// Also delete what they kept, or only that if the function is already gone
+        #[arg(long)]
+        data: bool,
         #[arg(required = true)]
         names: Vec<String>,
     },
@@ -171,6 +174,13 @@ pub struct Deploy {
     /// Also call it by itself, such as every 10m, 2h or 1d, or at times like cron: "0 3 * * *"
     #[arg(long, value_name = "TIME")]
     pub every: Option<String>,
+    /// Requests that one VM handles at once. Default 1, and 50 with --data
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1000))]
+    pub concurrency: Option<u32>,
+    /// Keep what the app writes to this directory, such as /data, also after its VM is gone and after
+    /// another deploy. The function then has one VM at most
+    #[arg(long, value_name = "DIR")]
+    pub data: Option<String>,
     /// Seconds until an unused VM is deleted
     #[arg(long, default_value_t = 60)]
     pub idle: u64,
@@ -235,9 +245,9 @@ pub fn parse() -> anyhow::Result<Cli> {
 
 /// Turns a `fire.toml` into options. It has no `copy`, so that a project can't reach for other files.
 fn from_toml(text: &str, dir: &std::path::Path) -> anyhow::Result<Vec<String>> {
-    const OPTIONS: [&str; 21] = [
+    const OPTIONS: [&str; 23] = [
         "name", "image", "install", "build", "start", "port", "domain", "every", "env", "env-file", "max", "min", "idle",
-        "timeout", "cpus", "memory", "disk", "lan", "offline", "workdir", "dockerfile",
+        "timeout", "cpus", "memory", "disk", "lan", "offline", "workdir", "dockerfile", "data", "concurrency",
     ];
     let table: toml::Table = text.parse()?;
     let mut options = Vec::new();

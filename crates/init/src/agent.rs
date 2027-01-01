@@ -58,6 +58,12 @@ fn handle(mut conn: File) {
         Action::List { pattern } => list(&conn, &pattern).map(|_| 0),
         Action::Listening => listening(&conn).map(|_| 0),
         Action::Tar { path } => tar(&conn, &path).map(|_| 0),
+        Action::Mount { path, user: owner } => boot::mount_data(&path).and_then(|_| {
+            let user = user(&owner)?;
+            std::os::unix::fs::chown(&path, Some(user.uid), Some(user.gid))?;
+            Ok(0)
+        }),
+        Action::Unmount { path } => boot::unmount(&path).map(|_| 0),
         Action::Sync => {
             unsafe { libc::sync() };
             Ok(0)

@@ -54,6 +54,10 @@ pub enum Action {
     Listening,
     /// Sends a tar archive as `STDOUT` frames.
     Tar { path: String },
+    /// Makes the data disk appear at a path, where this user can write.
+    Mount { path: String, user: String },
+    /// Takes the data disk away again. Fails if something still uses it.
+    Unmount { path: String },
     /// Writes everything to the disk.
     Sync,
     /// Stops every process, syncs the disk, and powers off.

@@ -4,7 +4,7 @@
 //! it. Like on AWS Lambda, a VM handles one request at a time, and is used again for the next one.
 
 use super::vm::{self, Vm};
-use super::{client, docker, domain, layers, memory, project, random, schedule, table, work::{self, Turn}, Plan, ROOT};
+use super::{client, data, docker, domain, layers, memory, project, random, schedule, table, work::{self, Turn}, Plan, ROOT};
 use crate::cli::{Deploy, Spec};
 use anyhow::{bail, ensure, Context, Result};
 use fire_proto::Action;
@@ -36,6 +36,9 @@ pub struct Function {
     max: u32,
     #[serde(default)]
     min: u32,
+    /// Requests that a VM handles at once.
+    #[serde(default = "one")]
+    concurrency: u32,
     idle: u64,
     timeout: u64,
     #[serde(default)]
@@ -46,6 +49,10 @@ pub struct Function {
     #[serde(default)]
     previous: Option<String>,
     pub vm: Vm,
+}
+
+fn one() -> u32 {
+    1
 }
 
 fn root() -> PathBuf {
@@ -290,8 +297,45 @@ fn make(options: &mut Deploy, path: Option<&Path>, name: String) -> Result<vm::T
     Ok(guard)
 }
 
+/// Saves a function with data. Its app starts anew each time, because what it remembers about the data
+/// could be old. But its files are in memory already, from the trial.
+fn save_without_app(vm: &mut Vm, dir: &str, saved: &Path) -> Result<()> {
+    if super::setup::on_mac() {
+        // There it boots each time, see `Vm::start_up`.
+        client::call(vm, Action::Sync)?;
+        return vm::save_disk(vm, &saved.join("disk.ext4"));
+    }
+    let start = Instant::now();
+    while client::call(vm, Action::Unmount { path: dir.into() }).is_err() {
+        if start.elapsed() > Duration::from_secs(5) {
+            // It doesn't want to end.
+            vm.restart(vm.cpus, vm.memory)?;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    vm::save(vm, &[saved.to_owned()])
+}
+
+/// Deletes the directory of a version if its deploy fails.
+struct Unsaved(Option<PathBuf>);
+
+impl Unsaved {
+    fn keep(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Unsaved {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+}
+
 /// Waits until the app listens, and returns where. An app can have its own idea about the port.
-fn wait_for_port(vm: &Vm, guess: u16, sure: bool) -> Result<u16> {
+fn wait_for_port(vm: &Vm, guess: u16, sure: bool, ended: &dyn Fn() -> bool, log: &dyn Fn() -> String) -> Result<u16> {
     let start = Instant::now();
     let mut other: Option<(u16, Instant)> = None;
     loop {
@@ -299,8 +343,8 @@ fn wait_for_port(vm: &Vm, guess: u16, sure: bool) -> Result<u16> {
             return Ok(guess);
         }
         let waited = start.elapsed() > Duration::from_secs(60);
-        if waited || !vm.is_running() {
-            let log = fs::read_to_string(vm.log()).unwrap_or_default();
+        if waited || ended() {
+            let log = log();
             let lines: Vec<&str> = log.lines().collect();
             let found = other.map_or(String::new(), |(port, _)| format!(", but on {port}"));
             let what = if waited { format!("doesn't listen on port {guess} after a minute{found}") } else { "ended".into() };
@@ -337,6 +381,12 @@ fn try_deploy(mut options: Deploy) -> Result<()> {
     if let Some(every) = &options.every {
         schedule::check(every)?;
     }
+    if let Some(dir) = &options.data {
+        let inside = dir.trim_end_matches('/');
+        ensure!(inside.starts_with('/') && !inside.contains("/../"), "--data needs a directory in the VM, such as /data");
+        ensure!(!["/app", "/fire", "/etc", "/usr", "/bin", "/lib", "/dev", "/proc", "/sys"].contains(&inside), "--data can't be {dir}, because that has other files");
+        options.max = 1;
+    }
     ensure!(options.min <= options.max, "--min can't be more than --max, which is {}", options.max);
     let path = Path::new(&options.source);
     let path = if path.exists() { Some(path.canonicalize()?) } else { None };
@@ -367,9 +417,26 @@ fn try_deploy(mut options: Deploy) -> Result<()> {
         client::write(vm, &format!("/fire/{file}"), text.as_bytes())?;
     }
     add_hooks(&mut vm.defaults.env);
-    eprintln!("Starting the app...");
-    client::call(vm, Action::Start(vm.main()))?;
-    let port = wait_for_port(vm, guess, wanted.is_some())?;
+    let saved = root().join(format!("{name}.{version}"));
+    fs::create_dir(&saved)?;
+    let unsaved = Unsaved(Some(saved.clone()));
+    let port = if let Some(dir) = options.data.take() {
+        vm.data = Some(dir.clone());
+        data::stand_in(vm, data::prepare(&name, options.spec.disk)?)?;
+        vm.restart(options.spec.cpus, options.spec.memory)?;
+        eprintln!("Trying the app with an empty {dir}...");
+        client::call(vm, Action::Mount { path: dir.clone(), user: vm.defaults.user.clone() })?;
+        let trial = client::Trial::start(vm, vm.main())?;
+        let port = wait_for_port(vm, guess, wanted.is_some(), &|| trial.ended(), &|| trial.output())?;
+        drop(trial);
+        save_without_app(vm, &dir, &saved)?;
+        port
+    } else {
+        eprintln!("Starting the app...");
+        client::call(vm, Action::Start(vm.main()))?;
+        let log = || fs::read_to_string(vm.log()).unwrap_or_default();
+        wait_for_port(vm, guess, wanted.is_some(), &|| !vm.is_running(), &log)?
+    };
     let vm = &guard.vm;
     let function = Function {
         name,
@@ -377,6 +444,7 @@ fn try_deploy(mut options: Deploy) -> Result<()> {
         port,
         max: options.max,
         min: options.min,
+        concurrency: options.concurrency.unwrap_or(if vm.data.is_some() { 50 } else { 1 }),
         idle: options.idle,
         timeout: options.timeout,
         domain,
@@ -384,20 +452,20 @@ fn try_deploy(mut options: Deploy) -> Result<()> {
         previous: old.as_ref().map(|old| old.version.clone()),
         vm: vm.clone().offline(offline),
     };
-    let saved = function.saved();
-    fs::create_dir(&saved)?;
-    let result = vm::save(vm, std::slice::from_ref(&saved)).and_then(|_| {
-        vm::punch_holes(&saved.join("memory"))?;
-        rehearse(&function)?;
-        if let Some(old) = &old {
-            old.describe()?;
-        }
-        function.publish()
-    });
-    if result.is_err() {
-        let _ = fs::remove_dir_all(&saved);
+    if vm.data.is_none() {
+        vm::save(vm, std::slice::from_ref(&saved))?;
     }
-    result?;
+    if saved.join("memory").exists() {
+        vm::punch_holes(&saved.join("memory"))?;
+    }
+    if vm.data.is_none() {
+        rehearse(&function)?;
+    }
+    if let Some(old) = &old {
+        old.describe()?;
+    }
+    function.publish()?;
+    unsaved.keep();
     if let Some(older) = old.and_then(|old| old.before()) {
         let _ = fs::remove_dir_all(older.saved());
     }
@@ -461,8 +529,9 @@ pub fn start_service(listen: Option<SocketAddr>) -> Result<()> {
     let unit = format!(
         "[Unit]\nDescription=fire functions\nAfter=network-online.target\nWants=network-online.target\n\n\
          [Service]\nExecStart={} serve --foreground --listen {listen}\nRestart=always\nRestartSec=1\n\
-         KillMode=mixed\nSuccessExitStatus=143\nLimitNOFILE=65536\nTasksMax=infinity\n\n[Install]\nWantedBy=multi-user.target\n",
-        program.display()
+         KillMode=mixed\nSuccessExitStatus=143\nLimitNOFILE=65536\nTasksMax=infinity\n{}\n[Install]\nWantedBy=multi-user.target\n",
+        program.display(),
+        if super::setup::on_mac() { "Environment=FIRE_MAC=1\n" } else { "" }
     );
     fs::write(UNIT, unit)?;
     super::tool("systemctl", &["daemon-reload"])?;
@@ -506,8 +575,14 @@ pub fn rollback(name: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn undeploy(names: &[String]) -> Result<()> {
+pub fn undeploy(names: &[String], with_data: bool) -> Result<()> {
     for name in names {
+        vm::check_name(name)?;
+        if with_data && Function::load(name).is_err() {
+            data::remove(name)?;
+            println!("{name}");
+            continue;
+        }
         let function = Function::load(name)?;
         fs::remove_file(root().join(format!("{name}.json")))?;
         if let Some(before) = function.before() {
@@ -515,6 +590,12 @@ pub fn undeploy(names: &[String]) -> Result<()> {
         }
         fs::remove_dir_all(function.saved())?;
         let _ = fs::remove_file(log_path(name));
+        if with_data {
+            // A VM that still has it can write on, to a file without a name.
+            let _ = data::remove(name);
+        } else if data::file(name).exists() {
+            eprintln!("The data of {name} stays, for when you deploy it again. To delete it: fire undeploy --data {name}");
+        }
         if let Some(domain) = &function.domain {
             domain::disconnect(domain).with_context(|| format!("{name} is gone, but {domain} is still in nginr"))?;
         }
@@ -539,6 +620,8 @@ pub fn list() -> Result<()> {
 struct Pool {
     /// VMs without a request, the most recent one last, and since when.
     idle: Vec<(Vm, Instant)>,
+    /// VMs at work that can take more requests, with how many they have, and whether one went wrong.
+    shared: Vec<(Vm, u32, bool)>,
     /// All VMs, also those that are still waking up.
     total: u32,
     waking: u32,
@@ -552,6 +635,12 @@ impl Pool {
         self.total += 1;
         self.waking += 1;
         VMS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn share(&mut self, vm: &Vm, most: u32) {
+        if most > 1 {
+            self.shared.push((vm.clone(), 1, false));
+        }
     }
 
     fn lose(&mut self, count: usize) {
@@ -576,6 +665,13 @@ impl Service {
         let deadline = start + Duration::from_secs(self.function.timeout);
         let mut pool = self.pool.lock().unwrap();
         loop {
+            let most = self.function.concurrency;
+            if let Some((vm, count, _)) = pool.shared.iter_mut().filter(|(vm, count, bad)| !bad && *count < most && vm.is_running()).min_by_key(|(_, count, _)| *count) {
+                if let Some(turn) = Turn::take(start) {
+                    *count += 1;
+                    return Ok((vm.clone(), turn));
+                }
+            }
             let working = pool.total > pool.waking + pool.idle.len() as u32;
             let left = PATIENCE.saturating_sub(start.elapsed());
             if pool.idle.is_empty() && working && !left.is_zero() {
@@ -598,6 +694,7 @@ impl Service {
                 if let Some(turn) = Turn::take(start) {
                     while let Some((vm, _)) = pool.idle.pop() {
                         if vm.is_running() {
+                            pool.share(&vm, most);
                             return Ok((vm, turn));
                         }
                         pool.lose(1);
@@ -606,7 +703,11 @@ impl Service {
                     if can_wake {
                         pool.add();
                         drop(pool);
-                        return self.wake().map(|vm| (vm, turn));
+                        let vm = self.wake()?;
+                        self.pool.lock().unwrap().share(&vm, most);
+                        // Others wait for this one.
+                        self.freed.notify_all();
+                        return Ok((vm, turn));
                     }
                     continue;
                 }
@@ -626,7 +727,14 @@ impl Service {
     fn wake(&self) -> Result<Vm> {
         let woken = random(4).and_then(|id| {
             let name = format!("{}-{id}", self.function.name);
-            vm::wake_from(&self.function.saved(), name, &self.function.vm, &self.function.name)
+            let woken = vm::wake_from(&self.function.saved(), name, &self.function.vm, &self.function.name)?;
+            if let Some(dir) = &self.function.vm.data {
+                if let Err(error) = self.start_app(&woken.0, dir) {
+                    let _ = woken.0.remove();
+                    return Err(error);
+                }
+            }
+            Ok(woken)
         });
         let mut pool = self.pool.lock().unwrap();
         pool.waking -= 1;
@@ -641,6 +749,18 @@ impl Service {
             self.first.lock().unwrap().get_or_insert((vm.name.clone(), asked));
         }
         Ok(vm)
+    }
+
+    fn start_app(&self, vm: &Vm, dir: &str) -> Result<()> {
+        client::call(vm, Action::Mount { path: dir.into(), user: vm.defaults.user.clone() })?;
+        client::call(vm, Action::Start(vm.main()))?;
+        let start = Instant::now();
+        while client::tcp(vm, self.function.port).is_err() {
+            ensure!(vm.is_running(), "the app ended. See: fire logs {}", self.function.name);
+            ensure!(start.elapsed() < Duration::from_secs(60), "the app doesn't listen on port {}", self.function.port);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Ok(())
     }
 
     /// Wakes up VMs until there are as many as `--min` asks for.
@@ -674,7 +794,20 @@ impl Service {
     }
 
     /// Takes a VM back. One that may still be at work on a broken request isn't used again.
-    fn release(&self, vm: Vm, healthy: bool) {
+    fn release(&self, vm: Vm, mut healthy: bool) {
+        let mut pool = self.pool.lock().unwrap();
+        if let Some(at) = pool.shared.iter().position(|(other, _, _)| other.name == vm.name) {
+            let (_, count, bad) = &mut pool.shared[at];
+            *count -= 1;
+            *bad |= !healthy;
+            if *count > 0 {
+                drop(pool);
+                self.freed.notify_one();
+                return;
+            }
+            healthy = !pool.shared.swap_remove(at).2;
+        }
+        drop(pool);
         if healthy {
             self.pool.lock().unwrap().idle.push((vm, Instant::now()));
         } else {

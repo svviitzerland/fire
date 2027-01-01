@@ -239,6 +239,79 @@ JS
   f undeploy $id-fn >/dev/null; check "undeploy" "" "$(f functions | grep $id-fn)"
   check "the domain is gone too" "000" "$(https -o /dev/null -w '%{http_code}')"
 }
+projects() {
+  base=http://127.0.0.1:8000; get() { curl -s -m 30 "$base/$id-$1"; }
+  project() { mkdir -p "$work/$1/$(dirname "$2")"; cat >"$work/$1/$2"; }
+  # Builds, has settings in a file, and listens where it wants.
+  project ts package.json <<<'{"scripts":{"build":"mkdir -p dist && cp src.js dist/index.js","start":"node dist/index.js"},"dependencies":{"ms":"2.1.3"}}'
+  project ts src.js <<<'require("ms"); require("http").createServer((q, r) => r.end("one " + process.env.WHO)).listen(3123, "127.0.0.1")'
+  printf 'name = "%s-ts"\nmax = 3\n[env]\nWHO = "file"\n' "$id" >"$work/ts/fire.toml"
+  project web index.html <<<'<h1>home</h1>'; project web about.html <<<'about'; project web .env <<<'SECRET=1'
+  project flask app.py <<<$'from flask import Flask\napp = Flask(__name__)\n@app.route("/")\ndef home(): return "flask"'; project flask requirements.txt <<<flask
+  # Stages, variables, a text, an owner, ignored files, and a port.
+  project dock Dockerfile <<'EOF'
+ARG TAG=latest
+FROM busybox:${TAG} AS base
+ENV GREETING="hello there"
+FROM base AS build
+WORKDIR /src
+COPY . .
+RUN <<END
+ls | tr '\n' ' ' > /out.txt
+sleep 1.5; echo "$GREETING" >> /out.txt
+END
+FROM base
+RUN adduser -D app
+COPY --from=build --chown=app /out.txt /srv/
+COPY <<END /srv/port.txt
+port ${PORT:-none}
+END
+WORKDIR /srv
+USER app
+EXPOSE 8123
+CMD mkdir /tmp/w && { cat out.txt port.txt; id -un; stat -c %U out.txt; } >/tmp/w/index.html && exec httpd -f -p 8123 -h /tmp/w
+EOF
+  project dock .dockerignore <<<$'*.secret\nDockerfile'; project dock a.secret <<<no; project dock b.txt <<<yes
+  project notes main.py <<'EOF'
+import http.server, os, time
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(s):
+        if s.path == "/slow": time.sleep(1)
+        if s.path == "/add": open("/keep/log", "a").write("x")
+        s.send_response(200); s.end_headers(); s.wfile.write(f"v1 {os.path.getsize('/keep/log') if os.path.exists('/keep/log') else 0}".encode())
+class S(http.server.ThreadingHTTPServer): request_queue_size = 64
+S(("", int(os.environ["PORT"])), H).serve_forever()
+EOF
+  printf 'data = "/keep"\nidle = 2\n' >"$work/notes/fire.toml"
+  (cd "$work/ts" && f deploy >"$work/ts.log") & (f deploy --name $id-web "$work/web" >"$work/web.log") & wait $(jobs -p)
+  (f deploy --name $id-flask "$work/flask" >"$work/flask.log") & (f deploy --name $id-dock "$work/dock" >"$work/dock.log") & wait $(jobs -p)
+  check "a project that builds, and its settings" "one file" "$(get ts)"
+  has "its own port is found" "port 3123" "$(cat "$work/ts.log")"
+  check "a website" "<h1>home</h1> about 404 404" "$(get web) $(get web/about) $(curl -s -o /dev/null -w '%{http_code}' $base/$id-web/.env) $(curl -s -o /dev/null -w '%{http_code}' --path-as-is $base/$id-web/../../etc/passwd)"
+  check "Flask gets a server" "flask" "$(get flask)"
+  check "a Dockerfile" "b.txt hello there port none app app" "$(get dock | tr '\n' ' ' | sed 's/ $//')"
+  sed -i.old s/one/two/ "$work/ts/src.js"; echo new >"$work/dock/c.txt"
+  has "packages are kept" "still the same" "$(cd "$work/ts" && f deploy)"
+  (cd "$work/ts" && f deploy -e WHO=option >/dev/null)
+  check "the new code runs, and options win" "two option" "$(get ts)"
+  f deploy --name $id-dock "$work/dock" >/dev/null; has "a changed file counts" "b.txt c.txt" "$(get dock)"
+  has "then nothing is new" "Starting after line" "$(f deploy --name $id-dock "$work/dock")"
+  project bad Dockerfile <<<$'FROM alpine\nRUN exit 7'; has "a step that fails" "line 2 of the Dockerfile: RUN exit 7: it ended with exit code 7" "$(f deploy --name $id-bad "$work/bad")"
+  printf 'prot = 1\n' >"$work/bad/fire.toml"; has "a wrong option" 'no option "prot"' "$(f deploy --name $id-bad "$work/bad")"
+  mkdir "$work/empty"; has "nothing to run" "can't tell what" "$(f deploy "$work/empty")"
+
+  f deploy --name $id-notes "$work/notes" >/dev/null; get notes/add >/dev/null; get notes/add >/dev/null; sleep 5
+  check "no VM is left" "" "$(f ps | grep $id-notes)"
+  check "data outlives the VM" "v1 2" "$(get notes)"
+  sed -i.old s/v1/v2/ "$work/notes/main.py"; f deploy --name $id-notes "$work/notes" >/dev/null
+  check "and a new version" "v2 3" "$(get notes/add)"
+  f rollback $id-notes >/dev/null; check "and a rollback" "v1 3" "$(get notes)"
+  since=$(date +%s); check "one VM, many requests" "20" "$(seq 20 | xargs -P 20 -I{} curl -s -m 20 -o /dev/null -w '%{http_code}\n' $base/$id-notes/slow | grep -c 200)"
+  check "at the same time" 1 "$(($(date +%s) - since < 6))"
+  has "undeploy keeps it" "stays" "$(f undeploy $id-notes)"
+  f undeploy --data $id-notes >/dev/null; has "and can delete it" "keeps no data" "$(f undeploy --data $id-notes)"
+  f undeploy $id-ts $id-web $id-flask $id-dock >/dev/null
+}
 cleanup() {
   f run -d --name $id-short alpine sh -c 'echo done; exit 3' >/dev/null; sleep 3
   has "the VM stops with its command" "stopped" "$(f ps | grep $id-short)"
@@ -294,7 +367,7 @@ p.stdin.close(); p.wait(5)
 PY
 }
 
-groups=("$@"); [[ $# == 0 ]] && groups=(basics images network files forks systems functions cleanup mcp)
+groups=("$@"); [[ $# == 0 ]] && groups=(basics images network files forks systems functions projects cleanup mcp)
 # The first one may have to create the Linux VM and download the image.
 f run alpine true
 for group in "${groups[@]}"; do (start=$SECONDS; $group >"$work/$group.log" 2>&1; echo "      $group: $((SECONDS - start)) s" >>"$work/$group.log") & done
